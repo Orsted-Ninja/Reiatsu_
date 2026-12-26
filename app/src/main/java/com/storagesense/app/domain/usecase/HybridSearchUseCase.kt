@@ -17,7 +17,7 @@ class HybridSearchUseCase @Inject constructor(
         if (query.isBlank()) return emptyList()
 
         return if (isImageSearch) {
-            searchRepository.searchImagesByClip(FloatArray(0), limit = limit)
+            searchRepository.searchImages(query, limit = limit)
         } else {
             searchRepository.searchHybrid(query, queryVector = null, limit = limit)
         }

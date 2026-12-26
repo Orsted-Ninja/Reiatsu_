@@ -27,7 +27,8 @@ class TestParsers(unittest.TestCase):
         self.assertTrue(len(doc.content_hash) == 64)
 
     def test_text_hashing(self):
-        test_file = Path(r"F:\ASCENT\idea\plan_project.md")
+        repo_plan = BASE_DIR.parent / "plan_project.md"
+        test_file = repo_plan if repo_plan.exists() else Path(r"F:\ASCENT\idea\plan_project.md")
         if not test_file.exists():
             self.skipTest("plan_project.md not found")
 

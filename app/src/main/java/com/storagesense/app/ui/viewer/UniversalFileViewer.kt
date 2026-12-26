@@ -313,7 +313,6 @@ private fun PdfViewerContent(file: FileItem) {
     var pageCount by remember { mutableIntStateOf(0) }
     var loadError by remember { mutableStateOf<String?>(null) }
     val renderedPages = remember { mutableStateMapOf<Int, Bitmap>() }
-    val coroutineScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
     var scale by remember { mutableFloatStateOf(1f) }
@@ -323,49 +322,28 @@ private fun PdfViewerContent(file: FileItem) {
         derivedStateOf { listState.firstVisibleItemIndex + 1 }
     }
 
+    var rendererHolder by remember { mutableStateOf<PdfRenderer?>(null) }
+
     DisposableEffect(realFile.absolutePath) {
         var pfd: ParcelFileDescriptor? = null
         var renderer: PdfRenderer? = null
 
-        val renderJob = try {
+        try {
             if (realFile.exists()) {
                 pfd = ParcelFileDescriptor.open(realFile, ParcelFileDescriptor.MODE_READ_ONLY)
                 renderer = PdfRenderer(pfd)
                 pageCount = renderer.pageCount
-
-                val activeRenderer = renderer
-                // Launch rendering job; we keep a handle so we can cancel before disposing renderer
-                coroutineScope.launch(Dispatchers.IO) {
-                    val initialCount = activeRenderer.pageCount.coerceAtMost(10)
-                    for (i in 0 until initialCount) {
-                        if (!coroutineContext.isActive) break // respect cancellation
-                        try {
-                            synchronized(activeRenderer) {
-                                val page = activeRenderer.openPage(i)
-                                val w = page.width * 2
-                                val h = page.height * 2
-                                val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                page.close()
-                                renderedPages[i] = bitmap
-                            }
-                        } catch (_: Exception) {
-                            // Individual page render failure — skip it
-                        }
-                    }
-                }
+                rendererHolder = renderer
             } else {
                 loadError = "PDF file not found on disk"
-                null
             }
         } catch (e: Exception) {
             loadError = "Failed to open PDF: ${e.localizedMessage}"
-            null
         }
 
         onDispose {
+            rendererHolder = null
             try {
-                renderJob?.cancel() // Cancel rendering before closing renderer
                 synchronized(renderer ?: Any()) {
                     renderer?.close()
                 }
@@ -373,6 +351,43 @@ private fun PdfViewerContent(file: FileItem) {
                 renderedPages.values.forEach { if (!it.isRecycled) it.recycle() }
                 renderedPages.clear()
             } catch (_: Exception) {}
+        }
+    }
+
+    LaunchedEffect(rendererHolder, firstVisiblePage, pageCount) {
+        val activeRenderer = rendererHolder ?: return@LaunchedEffect
+        if (pageCount <= 0) return@LaunchedEffect
+
+        val center = (firstVisiblePage - 1).coerceIn(0, pageCount - 1)
+        val windowStart = (center - 2).coerceAtLeast(0)
+        val windowEnd = (center + 4).coerceAtMost(pageCount - 1)
+
+        withContext(Dispatchers.IO) {
+            // Evict pages far from the visible window to prevent OOM on large PDFs
+            val staleKeys = renderedPages.keys.filter { it < center - 6 || it > center + 8 }
+            for (k in staleKeys) {
+                renderedPages.remove(k)?.let { if (!it.isRecycled) it.recycle() }
+            }
+
+            for (i in windowStart..windowEnd) {
+                if (!coroutineContext.isActive) break
+                if (renderedPages.containsKey(i)) continue
+                try {
+                    synchronized(activeRenderer) {
+                        val page = activeRenderer.openPage(i)
+                        val maxDim = 1440f
+                        val scaleFactor = minOf(2f, maxDim / maxOf(page.width, page.height).coerceAtLeast(1))
+                        val w = (page.width * scaleFactor).toInt().coerceAtLeast(1)
+                        val h = (page.height * scaleFactor).toInt().coerceAtLeast(1)
+                        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        page.close()
+                        renderedPages[i] = bitmap
+                    }
+                } catch (_: Exception) {
+                    // Individual page render failure — skip it
+                }
+            }
         }
     }
 
@@ -1081,15 +1096,15 @@ private fun isTextOrCodeExtension(ext: String): Boolean {
 private fun shareFile(context: Context, file: FileItem) {
     try {
         val target = File(file.path)
-        val uri = try {
-            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
-        } catch (_: Exception) {
-            Uri.fromFile(target)
+        if (!target.exists()) {
+            Toast.makeText(context, "File not found", Toast.LENGTH_SHORT).show()
+            return
         }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "*/*"
             putExtra(Intent.EXTRA_STREAM, uri)
-            flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(intent, "Share ${file.name}"))
     } catch (_: Exception) {

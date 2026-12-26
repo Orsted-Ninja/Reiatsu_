@@ -429,7 +429,7 @@ fun ImagesScreen(viewModel: ImagesViewModel) {
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                items(images, key = { it.id }) { fileItem ->
+                items(images, key = { it.path }) { fileItem ->
                     AsyncImage(
                         model = ImageRequest.Builder(LocalContext.current)
                             .data(File(fileItem.path))

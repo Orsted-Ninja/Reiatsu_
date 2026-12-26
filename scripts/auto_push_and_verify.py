@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 MODEL_FILE = Path(os.path.expanduser("~/.storagesense_models/gemma-2b-it-gpu-int4.bin"))
-APK_FILE = Path(r"C:\Users\ASUS\.gradle-ascent-build\app\outputs\apk\debug\app-debug.apk")
+APK_FILE = Path.home() / ".gradle-ascent-build/app/outputs/apk/debug/app-debug.apk"
 
 print("[AUTO-PUSH] Waiting for phone to connect via ADB...")
 sys.stdout.flush()

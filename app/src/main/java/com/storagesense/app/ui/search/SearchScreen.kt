@@ -600,7 +600,7 @@ fun SearchResultItemCard(
                 if (!snippet.isNullOrBlank() && snippet != "File in ${file.path}") {
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = snippet,
+                        text = snippet.replace("<b>", "").replace("</b>", ""),
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                         color = SensePrimary,
                         maxLines = 1,

@@ -73,6 +73,6 @@ interface FileMetadataDao {
     @Query("DELETE FROM file_metadata WHERE path = :path")
     suspend fun deleteByPath(path: String)
 
-    @Query("DELETE FROM file_metadata WHERE path LIKE :prefix || '%'")
+    @Query("DELETE FROM file_metadata WHERE path = :prefix OR path LIKE :prefix || '/%'")
     suspend fun deleteByPathPrefix(prefix: String): Int
 }

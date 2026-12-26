@@ -12,6 +12,7 @@ import com.storagesense.app.domain.model.StorageIntent
 import com.storagesense.app.domain.repository.FileRepository
 import com.storagesense.app.domain.usecase.DuplicateDetectionUseCase
 import com.storagesense.app.domain.usecase.HybridSearchUseCase
+import com.storagesense.app.indexing.StorageIndexManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -63,7 +64,8 @@ class SearchViewModel @Inject constructor(
     private val fileRepository: FileRepository,
     private val duplicateDetectionUseCase: DuplicateDetectionUseCase,
     private val intentParser: IntentParser,
-    private val actionEngine: ActionEngine
+    private val actionEngine: ActionEngine,
+    private val storageIndexManager: StorageIndexManager
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SearchUiState())
@@ -77,6 +79,18 @@ class SearchViewModel @Inject constructor(
             _uiState.value = _uiState.value.copy(totalIndexedCount = count)
             // Load initial recent items
             performSearch("", _uiState.value.activeFilter, _uiState.value.activeSort)
+        }
+
+        viewModelScope.launch {
+            storageIndexManager.progress.collect { prog ->
+                if (!prog.isRunning && _uiState.value.query.isBlank()) {
+                    val count = fileRepository.getTotalIndexedCount()
+                    _uiState.value = _uiState.value.copy(totalIndexedCount = count)
+                    if (count > 0 && _uiState.value.results.isEmpty()) {
+                        performSearch("", _uiState.value.activeFilter, _uiState.value.activeSort)
+                    }
+                }
+            }
         }
     }
 
@@ -167,9 +181,9 @@ class SearchViewModel @Inject constructor(
                         }
                     }
 
-                    // Natural language intent query or keyword hybrid search
+                    // Natural language intent query or keyword hybrid search (skip slow LLM on live typing)
                     else -> {
-                        val parsed = intentParser.parse(query)
+                        val parsed = intentParser.parse(query, useLlm = false)
                         if (parsed is StorageIntent.Search) {
                             hybridSearchUseCase(query = parsed.query, isImageSearch = parsed.isImageSearch)
                         } else if (parsed is StorageIntent.Filter) {

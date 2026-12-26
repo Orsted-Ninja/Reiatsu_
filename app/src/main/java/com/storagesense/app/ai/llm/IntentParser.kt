@@ -17,7 +17,7 @@ class IntentParser @Inject constructor(
      * Parses natural language user input into a strongly-typed StorageIntent.
      * Uses deterministic fast-paths for instant response, and Gemma on-device LLM for complex queries.
      */
-    suspend fun parse(userInput: String): StorageIntent {
+    suspend fun parse(userInput: String, useLlm: Boolean = true): StorageIntent {
         val raw = userInput.trim()
         val lower = raw.lowercase()
 
@@ -83,8 +83,32 @@ class IntentParser @Inject constructor(
             return StorageIntent.Filter(folderKeyword = "telegram", label = "Telegram Downloads & Media")
         }
 
-        // 4. If On-Device Gemma LLM is available, use it for intelligent intent extraction
-        if (llmEngine != null && llmEngine.isModelAvailable()) {
+        // 3.5 Deterministic Action Fast-Paths (instant response without waiting on LLM)
+        val isDeduplicate = lower.contains("duplicate") || lower.contains("dupe") || lower.contains("dedup")
+        val isCleanup = lower.contains("clean") || lower.contains("free up") || lower.contains("clear space")
+        val isDelete = lower.startsWith("delete") || lower.startsWith("remove") || lower.startsWith("trash")
+
+        if (isDeduplicate) {
+            val cleanQuery = raw.replace(Regex("(?i)(remove|find|delete|show|detect)\\s+(all\\s+)?(duplicate[s]?|dupe[s]?)\\s*(of|in)?"), "").trim()
+            return StorageIntent.Deduplicate(targetQuery = cleanQuery.ifEmpty { null })
+        }
+
+        if (isCleanup) {
+            val targetBytes = parseTargetBytes(raw) ?: (5L * 1024L * 1024L * 1024L)
+            return StorageIntent.Cleanup(targetBytes = targetBytes)
+        }
+
+        if (isDelete) {
+            val query = raw.replace(Regex("(?i)^(delete|remove|trash)\\s+"), "").trim()
+            return StorageIntent.Delete(query = query, permanent = false)
+        }
+
+        if (lower.contains("inspect archive") || lower == "archives") {
+            return StorageIntent.Filter(category = FileCategory.ARCHIVE, label = "Archive Files (.zip, .rar, .7z)")
+        }
+
+        // 4. If On-Device Gemma LLM is available, use it for complex natural language queries
+        if (useLlm && llmEngine != null && llmEngine.isModelAvailable()) {
             val prompt = """
 You are the StorageSense intent classifier. The user wants to manage their Android files.
 Analyze this input: "$raw"
@@ -114,27 +138,7 @@ Output JSON:
             }
         }
 
-        // 5. Pattern Match Fallback
-        val isDeduplicate = lower.contains("duplicate") || lower.contains("dupe") || lower.contains("dedup")
-        val isCleanup = lower.contains("clean") || lower.contains("free up") || lower.contains("clear space")
-        val isDelete = lower.startsWith("delete") || lower.startsWith("remove") || lower.startsWith("trash")
-
-        if (isDeduplicate) {
-            val cleanQuery = raw.replace(Regex("(?i)(remove|find|delete|show|detect)\\s+(all\\s+)?(duplicate[s]?|dupe[s]?)\\s*(of|in)?"), "").trim()
-            return StorageIntent.Deduplicate(targetQuery = cleanQuery.ifEmpty { null })
-        }
-
-        if (isCleanup) {
-            val targetBytes = parseTargetBytes(raw) ?: (5L * 1024L * 1024L * 1024L)
-            return StorageIntent.Cleanup(targetBytes = targetBytes)
-        }
-
-        if (isDelete) {
-            val query = raw.replace(Regex("(?i)^(delete|remove|trash)\\s+"), "").trim()
-            return StorageIntent.Delete(query = query, permanent = false)
-        }
-
-        // Clean search query prefix
+        // 5. Clean search query prefix fallback
         val cleanQuery = raw
             .replace(Regex("(?i)^(find|search|show|get|list|locate|display|what is|what are|where is|tell me|give me)\\s+(all\\s+)?(my\\s+)?"), "")
             .trim()

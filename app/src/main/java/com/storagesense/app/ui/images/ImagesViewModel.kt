@@ -165,7 +165,7 @@ class ImagesViewModel @Inject constructor(
 
             for ((idx, photo) in photos.withIndex()) {
                 val file = File(photo.path)
-                if (!file.exists() || !file.canRead()) continue
+                if (!file.exists() || !file.canRead() || faceClusterDao.hasFaceForPath(file.absolutePath)) continue
 
                 if (idx % 3 == 0) {
                     _faceScanProgress.value = "Scanning photo ${idx + 1} of $total..."

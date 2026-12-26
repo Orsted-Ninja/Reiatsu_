@@ -128,7 +128,7 @@ data class MediaItem(
             extension = ext,
             sizeBytes = sizeBytes,
             lastModifiedEpochMs = dateModifiedEpochMs,
-            sha256Hash = "hash_${id}_${sizeBytes}",
+            sha256Hash = "",
             category = if (isVideo) FileCategory.VIDEO else if (isDocumentOrNote) FileCategory.DOCUMENT_PDF else FileCategory.IMAGE_PHOTO,
             isImportant = false
         )
@@ -243,22 +243,30 @@ class ViewViewModel @Inject constructor(
         }
     }
 
+    private var loadDataJob: kotlinx.coroutines.Job? = null
+    private var dupScanJob: kotlinx.coroutines.Job? = null
+
     fun loadData() {
-        viewModelScope.launch {
-            val dbFiles = fileRepository.getAllFiles()
-            processFiles(dbFiles)
+        loadDataJob?.cancel()
+        loadDataJob = viewModelScope.launch {
+            val dbFiles = withContext(Dispatchers.IO) { fileRepository.getAllFiles() }
+            withContext(Dispatchers.Default) {
+                processFiles(dbFiles)
+            }
 
             val media = withContext(Dispatchers.IO) {
                 queryDeviceMedia(dbFiles)
             }
             val memories = buildSpotlightMemories(media)
 
-            val clusterIds = faceClusterDao.getAllPersonClusterIds()
+            val clusterIds = withContext(Dispatchers.IO) { faceClusterDao.getAllPersonClusterIds() }
             val clusterMap = mutableMapOf<Int, List<FaceClusterEntity>>()
-            for (id in clusterIds) {
-                val faces = faceClusterDao.getFacesForPerson(id)
-                if (faces.isNotEmpty()) {
-                    clusterMap[id] = faces
+            withContext(Dispatchers.IO) {
+                for (id in clusterIds) {
+                    val faces = faceClusterDao.getFacesForPerson(id)
+                    if (faces.isNotEmpty()) {
+                        clusterMap[id] = faces
+                    }
                 }
             }
 
@@ -1075,10 +1083,6 @@ class ViewViewModel @Inject constructor(
             CategoryCardData(ViewCategoryType.DOWNLOADS, "Downloads", downloads.size, downloadsBytes, StorageDownload)
         )
 
-        val exactDups = duplicateDetectionUseCase.findExactDuplicates()
-        val duplicateDeleteItems = exactDups.flatMap { it.deleteCandidates }
-        val duplicateBytes = duplicateDeleteItems.sumOf { it.sizeBytes }
-
         val largeFiles = files.filter { it.sizeBytes >= 100L * 1024L * 1024L }
         val now = System.currentTimeMillis()
         val weekAgo = now - (7L * 24L * 60L * 60L * 1000L)
@@ -1086,7 +1090,7 @@ class ViewViewModel @Inject constructor(
         val halfYearAgo = now - (180L * 24L * 60L * 60L * 1000L)
         val oldFiles = files.filter { it.lastModifiedEpochMs < halfYearAgo }
 
-        val trashStats = safeFileOps.getTrashStats()
+        val trashStats = withContext(Dispatchers.IO) { safeFileOps.getTrashStats() }
 
         val whatsappFiles = files.filter { it.path.contains("WhatsApp", ignoreCase = true) }
         val telegramFiles = files.filter { it.path.contains("Telegram", ignoreCase = true) }
@@ -1099,47 +1103,71 @@ class ViewViewModel @Inject constructor(
             openedFiles.take(30)
         }
 
-        val collections = listOf(
-            CollectionCardData(CollectionType.DUPLICATES, "Duplicates", "Identical duplicate files", duplicateDeleteItems.size, duplicateBytes, StorageDuplicate, if (duplicateBytes > 0) "${formatBytes(duplicateBytes)} reclaimable" else null),
-            CollectionCardData(CollectionType.LARGE_FILES, "Large files", "Files above 100 MB", largeFiles.size, largeFiles.sumOf { it.sizeBytes }, StorageVideo),
-            CollectionCardData(CollectionType.RECENTLY_ADDED, "Recently added", "Saved in past 7 days", recentAdded.size, recentAdded.sumOf { it.sizeBytes }, StorageDoc),
-            CollectionCardData(CollectionType.RECENTLY_OPENED, "Recently opened", "Active files on device", recentOpenedFiles.size, recentOpenedFiles.sumOf { it.sizeBytes }, StoragePhoto),
-            CollectionCardData(CollectionType.OLD_FILES, "Old files", "Unmodified in 6+ months", oldFiles.size, oldFiles.sumOf { it.sizeBytes }, StorageOther),
-            CollectionCardData(CollectionType.RECENTLY_DELETED, "Recently deleted", "Staged in Trash (30 days)", trashStats.first, trashStats.second, StorageArchive),
-            CollectionCardData(CollectionType.WHATSAPP_MEDIA, "WhatsApp Media", "Received images & videos", whatsappFiles.size, whatsappFiles.sumOf { it.sizeBytes }, StoragePhoto),
-            CollectionCardData(CollectionType.TELEGRAM_MEDIA, "Telegram Media", "Downloaded from Telegram", telegramFiles.size, telegramFiles.sumOf { it.sizeBytes }, StoragePhoto)
-        )
-
-        val insights = mutableListOf<StorageInsight>()
-        if (videosBytes >= 1024L * 1024L * 1024L) {
-            insights.add(StorageInsight("Videos are using ${formatBytes(videosBytes)}", "Videos account for the largest media segment."))
-        }
-        if (duplicateBytes > 0) {
-            insights.add(StorageInsight("You have ${formatBytes(duplicateBytes)} of duplicate files", "Clean up redundant copies to reclaim device storage safely."))
-        }
         val oldDownloads = downloads.filter { (now - it.lastModifiedEpochMs) > (90L * 24L * 60L * 60L * 1000L) }
-        if (oldDownloads.isNotEmpty()) {
-            insights.add(StorageInsight("Downloads haven't been cleaned in months", "${oldDownloads.size} items in Downloads are over 90 days old."))
+
+        fun buildCollectionsAndMetrics(duplicateDeleteItems: List<FileItem>) {
+            val duplicateBytes = duplicateDeleteItems.sumOf { it.sizeBytes }
+            val collections = listOf(
+                CollectionCardData(CollectionType.DUPLICATES, "Duplicates", "Identical duplicate files", duplicateDeleteItems.size, duplicateBytes, StorageDuplicate, if (duplicateBytes > 0) "${formatBytes(duplicateBytes)} reclaimable" else null),
+                CollectionCardData(CollectionType.LARGE_FILES, "Large files", "Files above 100 MB", largeFiles.size, largeFiles.sumOf { it.sizeBytes }, StorageVideo),
+                CollectionCardData(CollectionType.RECENTLY_ADDED, "Recently added", "Saved in past 7 days", recentAdded.size, recentAdded.sumOf { it.sizeBytes }, StorageDoc),
+                CollectionCardData(CollectionType.RECENTLY_OPENED, "Recently opened", "Active files on device", recentOpenedFiles.size, recentOpenedFiles.sumOf { it.sizeBytes }, StoragePhoto),
+                CollectionCardData(CollectionType.OLD_FILES, "Old files", "Unmodified in 6+ months", oldFiles.size, oldFiles.sumOf { it.sizeBytes }, StorageOther),
+                CollectionCardData(CollectionType.RECENTLY_DELETED, "Recently deleted", "Staged in Trash (30 days)", trashStats.first, trashStats.second, StorageArchive),
+                CollectionCardData(CollectionType.WHATSAPP_MEDIA, "WhatsApp Media", "Received images & videos", whatsappFiles.size, whatsappFiles.sumOf { it.sizeBytes }, StoragePhoto),
+                CollectionCardData(CollectionType.TELEGRAM_MEDIA, "Telegram Media", "Downloaded from Telegram", telegramFiles.size, telegramFiles.sumOf { it.sizeBytes }, StoragePhoto)
+            )
+
+            val insights = mutableListOf<StorageInsight>()
+            if (videosBytes >= 1024L * 1024L * 1024L) {
+                insights.add(StorageInsight("Videos are using ${formatBytes(videosBytes)}", "Videos account for the largest media segment."))
+            }
+            if (duplicateBytes > 0) {
+                insights.add(StorageInsight("You have ${formatBytes(duplicateBytes)} of duplicate files", "Clean up redundant copies to reclaim device storage safely."))
+            }
+            if (oldDownloads.isNotEmpty()) {
+                insights.add(StorageInsight("Downloads haven't been cleaned in months", "${oldDownloads.size} items in Downloads are over 90 days old."))
+            }
+
+            val reclaimableCategories = listOf(
+                ReclaimableCategory("Duplicate photos", duplicateDeleteItems.filter { it.category == FileCategory.IMAGE_PHOTO }.sumOf { it.sizeBytes }, duplicateDeleteItems.filter { it.category == FileCategory.IMAGE_PHOTO }),
+                ReclaimableCategory("Large videos", videos.filter { it.sizeBytes >= 100L * 1024L * 1024L }.sumOf { it.sizeBytes }, videos.filter { it.sizeBytes >= 100L * 1024L * 1024L }),
+                ReclaimableCategory("Old downloads", oldDownloads.sumOf { it.sizeBytes }, oldDownloads),
+                ReclaimableCategory("Unused files", apps.sumOf { it.sizeBytes }, apps)
+            )
+            val totalReclaimable = reclaimableCategories.sumOf { it.bytes }
+
+            _uiState.value = _uiState.value.copy(
+                totalUsedBytes = usedDeviceBytes,
+                totalDeviceBytes = totalDeviceBytes,
+                segments = segments,
+                insights = insights,
+                categories = categories,
+                collections = collections,
+                reclaimableTotalBytes = totalReclaimable,
+                reclaimableCategories = reclaimableCategories
+            )
         }
 
-        val reclaimableCategories = listOf(
-            ReclaimableCategory("Duplicate photos", duplicateDeleteItems.filter { it.category == FileCategory.IMAGE_PHOTO }.sumOf { it.sizeBytes }, duplicateDeleteItems.filter { it.category == FileCategory.IMAGE_PHOTO }),
-            ReclaimableCategory("Large videos", videos.filter { it.sizeBytes >= 100L * 1024L * 1024L }.sumOf { it.sizeBytes }, videos.filter { it.sizeBytes >= 100L * 1024L * 1024L }),
-            ReclaimableCategory("Old downloads", oldDownloads.sumOf { it.sizeBytes }, oldDownloads),
-            ReclaimableCategory("Unused files", apps.sumOf { it.sizeBytes }, apps)
-        )
-        val totalReclaimable = reclaimableCategories.sumOf { it.bytes }
+        // Emit instant UI breakdown immediately without blocking on multi-GB SHA-256 hashing
+        val preHashedDupItems = files
+            .filter { !it.sha256Hash.isNullOrEmpty() }
+            .groupBy { it.sha256Hash!! }
+            .filter { it.value.size > 1 }
+            .flatMap { (_, grp) -> grp.sortedByDescending { it.lastModifiedEpochMs }.drop(1) }
 
-        _uiState.value = _uiState.value.copy(
-            totalUsedBytes = usedDeviceBytes,
-            totalDeviceBytes = totalDeviceBytes,
-            segments = segments,
-            insights = insights,
-            categories = categories,
-            collections = collections,
-            reclaimableTotalBytes = totalReclaimable,
-            reclaimableCategories = reclaimableCategories
-        )
+        buildCollectionsAndMetrics(preHashedDupItems)
+
+        // Compute full duplicate scan asynchronously once without blocking category breakdown
+        if (files.isNotEmpty() && dupScanJob?.isActive != true) {
+            dupScanJob = viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val exactDups = duplicateDetectionUseCase.findExactDuplicates()
+                    val dupDeleteItems = exactDups.flatMap { it.deleteCandidates }
+                    buildCollectionsAndMetrics(dupDeleteItems)
+                } catch (_: Exception) {}
+            }
+        }
     }
 
     private fun sortFiles(files: List<FileItem>, sort: SortOption): List<FileItem> {

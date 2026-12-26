@@ -24,44 +24,46 @@ class PptxExtractor : DocumentExtractor {
     }
 
     fun extractFromStream(inputStream: InputStream): ExtractionResult {
-        val zip = ZipInputStream(inputStream)
-        var entry = zip.nextEntry
         val slidePages = mutableListOf<ExtractedPage>()
-        var slideCounter = 1
+        val slideNumRegex = Regex("ppt/slides/slide(\\d+)\\.xml")
 
-        while (entry != null) {
-            val name = entry.name
-            if (name.startsWith("ppt/slides/slide") && name.endsWith(".xml")) {
-                val slideText = StringBuilder()
-                val parser = Xml.newPullParser()
-                parser.setInput(zip, "UTF-8")
-                var eventType = parser.eventType
+        ZipInputStream(inputStream).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null) {
+                val match = slideNumRegex.matchEntire(entry.name)
+                if (match != null) {
+                    val slideNum = match.groupValues[1].toIntOrNull() ?: 0
+                    val slideText = StringBuilder()
+                    val parser = Xml.newPullParser()
+                    parser.setInput(zip, "UTF-8")
+                    var eventType = parser.eventType
 
-                while (eventType != XmlPullParser.END_DOCUMENT) {
-                    if (eventType == XmlPullParser.START_TAG) {
-                        val tagName = parser.name
-                        if (tagName == "t" || tagName.endsWith(":t")) {
-                            slideText.append(parser.nextText()).append(" ")
-                        } else if (tagName == "p" || tagName.endsWith(":p")) {
-                            slideText.append("\n")
+                    while (eventType != XmlPullParser.END_DOCUMENT) {
+                        if (eventType == XmlPullParser.START_TAG) {
+                            val tagName = parser.name
+                            if (tagName == "t" || tagName.endsWith(":t")) {
+                                slideText.append(parser.nextText()).append(" ")
+                            } else if (tagName == "p" || tagName.endsWith(":p")) {
+                                slideText.append("\n")
+                            }
                         }
+                        eventType = parser.next()
                     }
-                    eventType = parser.next()
-                }
 
-                val trimmed = slideText.toString().trim()
-                if (trimmed.isNotEmpty()) {
-                    slidePages.add(ExtractedPage(slideCounter, trimmed))
+                    val trimmed = slideText.toString().trim()
+                    if (trimmed.isNotEmpty()) {
+                        slidePages.add(ExtractedPage(slideNum, trimmed))
+                    }
                 }
-                slideCounter++
+                entry = zip.nextEntry
             }
-            entry = zip.nextEntry
         }
 
-        val fullText = slidePages.joinToString("\n\n") { it.text }
+        val sortedSlides = slidePages.sortedBy { it.pageNumber }
+        val fullText = sortedSlides.joinToString("\n\n") { it.text }
         return ExtractionResult(
             fullText = fullText,
-            pages = slidePages,
+            pages = sortedSlides,
             needsOcrFallback = false
         )
     }

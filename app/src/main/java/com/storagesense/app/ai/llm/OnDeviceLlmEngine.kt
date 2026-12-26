@@ -27,26 +27,26 @@ class OnDeviceLlmEngine @Inject constructor(
     private var isInitializing = false
 
     companion object {
-        const val MAX_TOKENS = 256
+        const val MAX_TOKENS = 2048
         const val TOP_K = 40
         const val TEMPERATURE = 0.2f
         const val RANDOM_SEED = 42
 
         val CANDIDATE_FILENAMES = listOf(
+            "gemma-2b-it-gpu-int4.bin",
+            "gemma-2b-it-cpu-int4.bin",
+            "gemma-2b-it.bin",
+            "gemma-2b.bin",
+            "gemma.bin",
+            "gemma2.bin",
+            "gemma-2b-it.task",
             "gemma-4-e2b-it.litertlm",
             "gemma4e2b.litertlm",
             "gemma4-e2b-q4.litertlm",
             "gemma-4-text-only.litertlm",
             "gemma4-e4b-q4.litertlm",
             "gemma4e4b.litertlm",
-            "gemma-2b-it-gpu-int4.bin",
-            "gemma-2b-it-cpu-int4.bin",
-            "gemma-2b-it.bin",
-            "gemma-2b.bin",
-            "gemma.bin",
-            "gemma4e2b.bin",
-            "gemma2.bin",
-            "gemma-2b-it.task"
+            "gemma4e2b.bin"
         )
     }
 
@@ -191,8 +191,9 @@ class OnDeviceLlmEngine @Inject constructor(
         }
 
         try {
+            val safePrompt = if (prompt.length > 5500) prompt.take(5500) else prompt
             android.util.Log.i("OnDeviceLlmEngine", "Calling inference.generateResponseAsync...")
-            val future = inference.generateResponseAsync(prompt) { partialResponse, done ->
+            val future = inference.generateResponseAsync(safePrompt) { partialResponse, done ->
                 if (!partialResponse.isNullOrEmpty()) {
                     android.util.Log.i("OnDeviceLlmEngine", "Received token chunk (${partialResponse.length} chars)")
                     trySend(partialResponse)

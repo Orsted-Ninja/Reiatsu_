@@ -63,8 +63,17 @@ class DuplicateDetector @Inject constructor(
             }.filter { it.key.isNotEmpty() && it.value.size > 1 }
 
             for ((_, sameHashFiles) in fastHashGroups) {
-                // If they share the exact byte length and the indexer's exact hash, they are exact duplicates
-                val fullHashGroups = mapOf(sameHashFiles.first().sha256Hash!! to sameHashFiles)
+                // Confirm full SHA-256 for large files (> 10 MB) since computeSha256 uses head/tail sampling
+                val fullHashGroups = if (sameHashFiles.first().sizeBytes > FileScanner.LARGE_FILE_THRESHOLD_BYTES) {
+                    sameHashFiles.mapNotNull { item ->
+                        val f = File(item.path)
+                        if (!f.exists()) return@mapNotNull null
+                        val fullHash = fileScanner.computeFullSha256(f)
+                        if (fullHash.isEmpty()) null else item.copy(sha256Hash = fullHash)
+                    }.groupBy { it.sha256Hash!! }.filter { it.value.size > 1 }
+                } else {
+                    mapOf(sameHashFiles.first().sha256Hash!! to sameHashFiles)
+                }
 
                 for ((_, exactFiles) in fullHashGroups) {
                     val sorted = sortCandidatesByKeepPriority(exactFiles)

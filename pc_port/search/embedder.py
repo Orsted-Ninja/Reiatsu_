@@ -46,9 +46,12 @@ class TextEmbedder:
                     from sentence_transformers import SentenceTransformer
                     model_dir = BASE_DIR / ".cache" / "models" / "all-MiniLM-L6-v2"
                     if model_dir.exists():
-                        self._model = SentenceTransformer(str(model_dir), device=device)
+                        self._model = SentenceTransformer(str(model_dir), device=device, local_files_only=True)
                     else:
-                        self._model = SentenceTransformer("all-MiniLM-L6-v2", device=device)
+                        try:
+                            self._model = SentenceTransformer("all-MiniLM-L6-v2", device=device, local_files_only=True)
+                        except Exception:
+                            self._model = SentenceTransformer("all-MiniLM-L6-v2", device=device)
         return self._model
 
     def embed_text(self, text: str) -> List[float]:

@@ -24,30 +24,30 @@ class DocxExtractor : DocumentExtractor {
     }
 
     fun extractFromStream(inputStream: InputStream): ExtractionResult {
-        val zip = ZipInputStream(inputStream)
-        var entry = zip.nextEntry
         val sb = StringBuilder()
+        ZipInputStream(inputStream).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null) {
+                if (entry.name == "word/document.xml") {
+                    val parser = Xml.newPullParser()
+                    parser.setInput(zip, "UTF-8")
+                    var eventType = parser.eventType
 
-        while (entry != null) {
-            if (entry.name == "word/document.xml") {
-                val parser = Xml.newPullParser()
-                parser.setInput(zip, "UTF-8")
-                var eventType = parser.eventType
-
-                while (eventType != XmlPullParser.END_DOCUMENT) {
-                    if (eventType == XmlPullParser.START_TAG) {
-                        val name = parser.name
-                        if (name == "t" || name.endsWith(":t")) {
-                            sb.append(parser.nextText()).append(" ")
-                        } else if (name == "p" || name.endsWith(":p")) {
-                            sb.append("\n")
+                    while (eventType != XmlPullParser.END_DOCUMENT) {
+                        if (eventType == XmlPullParser.START_TAG) {
+                            val name = parser.name
+                            if (name == "t" || name.endsWith(":t")) {
+                                sb.append(parser.nextText()).append(" ")
+                            } else if (name == "p" || name.endsWith(":p")) {
+                                sb.append("\n")
+                            }
                         }
+                        eventType = parser.next()
                     }
-                    eventType = parser.next()
+                    break
                 }
-                break
+                entry = zip.nextEntry
             }
-            entry = zip.nextEntry
         }
 
         val text = sb.toString().trim()

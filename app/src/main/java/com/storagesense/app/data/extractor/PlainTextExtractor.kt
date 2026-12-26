@@ -13,7 +13,19 @@ class PlainTextExtractor : DocumentExtractor {
 
     override suspend fun extractText(file: File): ExtractionResult {
         return try {
-            val text = file.readText(StandardCharsets.UTF_8).trim()
+            val maxChars = 512 * 1024
+            val sb = StringBuilder()
+            file.bufferedReader(StandardCharsets.UTF_8).use { reader ->
+                val buf = CharArray(8192)
+                var remaining = maxChars
+                while (remaining > 0) {
+                    val read = reader.read(buf, 0, minOf(buf.size, remaining))
+                    if (read == -1) break
+                    sb.append(buf, 0, read)
+                    remaining -= read
+                }
+            }
+            val text = sb.toString().trim()
             ExtractionResult(
                 fullText = text,
                 pages = listOf(ExtractedPage(1, text)),

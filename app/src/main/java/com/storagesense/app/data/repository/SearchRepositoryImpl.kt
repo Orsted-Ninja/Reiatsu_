@@ -31,6 +31,10 @@ class SearchRepositoryImpl @Inject constructor(
         return hybridSearchEngine.searchImages("", limit = limit)
     }
 
+    override suspend fun searchImages(query: String, limit: Int): List<SearchResult> {
+        return hybridSearchEngine.searchImages(query, limit = limit)
+    }
+
     override suspend fun searchHybrid(query: String, queryVector: FloatArray?, limit: Int): List<SearchResult> {
         return hybridSearchEngine.searchHybrid(query, queryVector = queryVector, limit = limit)
     }

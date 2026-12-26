@@ -254,7 +254,7 @@ class StorageIndexManager @Inject constructor(
                                 }
                             }
 
-                            if (visionResult.hasFaces) {
+                            if (visionResult.hasFaces && !faceClusterDao.hasFaceForPath(doc.path)) {
                                 try {
                                     val faces = faceDetectionEngine.detectFacesInFile(java.io.File(doc.path))
                                     for (face in faces) {

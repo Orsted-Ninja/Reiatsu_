@@ -182,19 +182,21 @@ class IndexingPipeline @Inject constructor(
 
         // Face Grouping hook via Google ML Kit
         try {
-            val detectedFaces = faceDetectionEngine.detectFacesInFile(file)
-            for (face in detectedFaces) {
-                val embedding = face.embedding
-                val buffer = java.nio.ByteBuffer.allocate(embedding.size * 4)
-                buffer.asFloatBuffer().put(embedding)
-                
-                val entity = FaceClusterEntity(
-                    imagePath = file.absolutePath,
-                    faceEmbedding = buffer.array(),
-                    personClusterId = -1, // Unclustered
-                    thumbnailPath = face.thumbnailPath
-                )
-                faceClusterDao.insertFace(entity)
+            if (!faceClusterDao.hasFaceForPath(file.absolutePath)) {
+                val detectedFaces = faceDetectionEngine.detectFacesInFile(file)
+                for (face in detectedFaces) {
+                    val embedding = face.embedding
+                    val buffer = java.nio.ByteBuffer.allocate(embedding.size * 4)
+                    buffer.asFloatBuffer().put(embedding)
+
+                    val entity = FaceClusterEntity(
+                        imagePath = file.absolutePath,
+                        faceEmbedding = buffer.array(),
+                        personClusterId = -1, // Unclustered
+                        thumbnailPath = face.thumbnailPath
+                    )
+                    faceClusterDao.insertFace(entity)
+                }
             }
         } catch (e: Exception) {
             // Ignore face detection errors for individual files

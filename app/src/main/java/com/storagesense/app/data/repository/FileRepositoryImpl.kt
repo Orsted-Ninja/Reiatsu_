@@ -106,6 +106,6 @@ class FileRepositoryImpl @Inject constructor(
     }
 
     override suspend fun deleteByPathPrefix(prefix: String): Int {
-        return dao.deleteByPathPrefix(prefix)
+        return dao.deleteByPathPrefix(prefix.trimEnd('/', '\\'))
     }
 }

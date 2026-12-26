@@ -146,24 +146,22 @@ class RagEngine @Inject constructor(
             val digest = buildRepresentativeDigest(primaryContent)
 
             if (onDeviceLlmEngine.isModelAvailable()) {
-                val prompt = """
-                    <start_of_turn>user
+                val modelName = onDeviceLlmEngine.getDetectedModelName() ?: "LLM"
+                val userContent = """
                     You are Reiatsu, an intelligent on-device document assistant running locally on Android.
                     Summarize the following representative content from "${topResult.file.name}" to address the request: "$query".
                     Structure your summary clearly:
-                    1. 📌 Overview & Core Objective
-                    2. 🔑 Key Concepts & Findings
-                    3. 💡 Main Takeaways
+                    1. Overview & Core Objective
+                    2. Key Concepts & Findings
+                    3. Main Takeaways
                     Keep the response concise and under 200 words.
 
                     Content Digest:
-                    \"\"\"
                     $digest
-                    \"\"\"
 
-                    Summary:<end_of_turn>
-                    <start_of_turn>model
+                    Summary:
                 """.trimIndent()
+                val prompt = formatTurnPrompt(modelName, userContent)
 
                 var emittedAny = false
                 try {
@@ -243,24 +241,22 @@ class RagEngine @Inject constructor(
         val digest = buildRepresentativeDigest(content)
 
         if (onDeviceLlmEngine.isModelAvailable()) {
-            val prompt = """
-                <start_of_turn>user
+            val modelName = onDeviceLlmEngine.getDetectedModelName() ?: "LLM"
+            val userContent = """
                 You are Reiatsu, an intelligent on-device document assistant running locally on Android.
                 Provide a structured, comprehensive summary of this document ("${file.name}").
                 Structure your response into:
-                1. 📌 Overview & Core Objective
-                2. 🔑 Key Concepts, Findings & Details
-                3. 💡 Main Takeaways
+                1. Overview & Core Objective
+                2. Key Concepts, Findings & Details
+                3. Main Takeaways
                 Keep it concise and under 200 words.
 
                 Document Digest:
-                \"\"\"
                 $digest
-                \"\"\"
 
-                Summary:<end_of_turn>
-                <start_of_turn>model
+                Summary:
             """.trimIndent()
+            val prompt = formatTurnPrompt(modelName, userContent)
 
             var emittedAny = false
             try {
@@ -282,6 +278,17 @@ class RagEngine @Inject constructor(
         // Structured synthesis generator when LLM is not loaded
         val summaryText = generateStructuredSummary(file, content)
         emit(summaryText)
+    }
+
+    private fun formatTurnPrompt(modelName: String, userContent: String): String {
+        val isGemma4 = modelName.contains("gemma-4", ignoreCase = true) ||
+                modelName.contains("gemma4", ignoreCase = true) ||
+                modelName.endsWith(".litertlm", ignoreCase = true)
+        return if (isGemma4) {
+            "<|turn>user\n$userContent<turn|>\n<|turn>model\n"
+        } else {
+            "<start_of_turn>user\n$userContent<end_of_turn>\n<start_of_turn>model\n"
+        }
     }
 
     /**
