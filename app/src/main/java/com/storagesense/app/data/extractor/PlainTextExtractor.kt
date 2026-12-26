@@ -1,5 +1,7 @@
 package com.storagesense.app.data.extractor
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.charset.StandardCharsets
 
@@ -11,8 +13,8 @@ class PlainTextExtractor : DocumentExtractor {
         return supported.contains(extension.lowercase())
     }
 
-    override suspend fun extractText(file: File): ExtractionResult {
-        return try {
+    override suspend fun extractText(file: File): ExtractionResult = withContext(Dispatchers.IO) {
+        try {
             val maxChars = 512 * 1024
             val sb = StringBuilder()
             file.bufferedReader(StandardCharsets.UTF_8).use { reader ->
@@ -31,7 +33,7 @@ class PlainTextExtractor : DocumentExtractor {
                 pages = listOf(ExtractedPage(1, text)),
                 needsOcrFallback = false
             )
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             ExtractionResult(fullText = "")
         }
     }

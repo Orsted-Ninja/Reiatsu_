@@ -16,12 +16,19 @@ class Bm25SearchEngine @Inject constructor(
         if (query.isBlank()) return emptyList()
 
         val matches = searchDao.searchBm25(query, limit)
-        val results = mutableListOf<SearchResult>()
+        if (matches.isEmpty()) return emptyList()
 
+        val entityById = HashMap<Long, com.storagesense.app.data.local.room.entity.FileMetadataEntity>(matches.size)
+        for (idChunk in matches.map { it.fileId }.distinct().chunked(450)) {
+            fileMetadataDao.getByIds(idChunk).forEach { entityById[it.id] = it }
+        }
+
+        val results = ArrayList<SearchResult>(matches.size)
         for (match in matches) {
-            val fileEntity = fileMetadataDao.getById(match.fileId) ?: continue
-            // Normalize positive relevance score to confidence [0.1, 1.0]
-            val normalizedScore = (match.bm25Score / (match.bm25Score + 2.0f)).coerceIn(0.1f, 1.0f)
+            val fileEntity = entityById[match.fileId] ?: continue
+            // Clamp non-negative so penalized hits cannot wrap through negative denominator
+            val safeBm25 = match.bm25Score.coerceAtLeast(0f)
+            val normalizedScore = (safeBm25 / (safeBm25 + 50.0f)).coerceIn(0.12f, 0.98f)
 
             results.add(
                 SearchResult(

@@ -1,15 +1,21 @@
 package com.storagesense.app.ai.llm
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.Environment
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -21,16 +27,22 @@ import javax.inject.Singleton
 class OnDeviceLlmEngine @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
-    private var llmInference: LlmInference? = null
-    private var activeModelPath: String? = null
+    @Volatile private var llmInference: LlmInference? = null
+    @Volatile private var activeModelPath: String? = null
     private val mutex = Mutex()
-    private var isInitializing = false
+    private val engineLock = Any()
+    private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var idleUnloadJob: Job? = null
+
+    private val prefs by lazy {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
 
     companion object {
         const val MAX_TOKENS = 2048
-        const val TOP_K = 40
-        const val TEMPERATURE = 0.2f
-        const val RANDOM_SEED = 42
+        const val IDLE_UNLOAD_DELAY_MS = 60_000L
+        const val PREFS_NAME = "storagesense_prefs"
+        const val PREF_USE_GEMMA_LLM = "use_gemma_llm"
 
         val CANDIDATE_FILENAMES = listOf(
             "gemma-2b-it-gpu-int4.bin",
@@ -106,6 +118,40 @@ class OnDeviceLlmEngine @Inject constructor(
         return findAllModelCandidates().firstOrNull()
     }
 
+    /**
+     * Lite Architecture default: false so normal/budget phones never allocate ~1.3-1.8 GB
+     * unless the user explicitly enables Generative Gemma LLM summaries in Settings.
+     */
+    fun isGemmaEnabledByUser(): Boolean {
+        return prefs.getBoolean(PREF_USE_GEMMA_LLM, false)
+    }
+
+    fun setGemmaEnabledByUser(enabled: Boolean) {
+        prefs.edit().putBoolean(PREF_USE_GEMMA_LLM, enabled).apply()
+        if (!enabled) {
+            unload()
+        }
+    }
+
+    fun getDeviceTotalRamGb(): Float {
+        return try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val info = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(info)
+            info.totalMem / (1024f * 1024f * 1024f)
+        } catch (_: Exception) {
+            0f
+        }
+    }
+
+    private fun scheduleIdleUnload() {
+        idleUnloadJob?.cancel()
+        idleUnloadJob = lifecycleScope.launch {
+            delay(IDLE_UNLOAD_DELAY_MS)
+            unload()
+        }
+    }
+
     fun isModelAvailable(): Boolean {
         return activeModelPath != null || findOnDeviceModelFile() != null
     }
@@ -122,30 +168,27 @@ class OnDeviceLlmEngine @Inject constructor(
     suspend fun initialize(): Boolean = withContext(Dispatchers.IO) {
         mutex.withLock {
             if (llmInference != null) return@withContext true
-            if (isInitializing) return@withContext false
-            isInitializing = true
 
             try {
                 val candidates = findAllModelCandidates()
                 if (candidates.isEmpty()) {
                     android.util.Log.w("OnDeviceLlmEngine", "No Gemma model files found on device.")
-                    isInitializing = false
                     return@withContext false
                 }
 
-                // Try candidates in order (Primary: Gemma 4 E2B -> Secondary: INT4 GPU)
                 for (modelFile in candidates) {
                     android.util.Log.i("OnDeviceLlmEngine", "Attempting MediaPipe LLM load: ${modelFile.name} (${modelFile.length()} bytes)")
-                    
+
                     try {
-                        llmInference = try {
+                        val loadedInference = try {
                             val gpuOptions = LlmInference.LlmInferenceOptions.builder()
                                 .setModelPath(modelFile.absolutePath)
                                 .setMaxTokens(MAX_TOKENS)
                                 .setPreferredBackend(LlmInference.Backend.GPU)
                                 .build()
-                            android.util.Log.i("OnDeviceLlmEngine", "Attempting GPU backend for ${modelFile.name}...")
                             LlmInference.createFromOptions(context, gpuOptions)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (gpuEx: Throwable) {
                             android.util.Log.w("OnDeviceLlmEngine", "GPU backend failed for ${modelFile.name} (${gpuEx.message}), trying CPU...")
                             val cpuOptions = LlmInference.LlmInferenceOptions.builder()
@@ -156,33 +199,41 @@ class OnDeviceLlmEngine @Inject constructor(
                             LlmInference.createFromOptions(context, cpuOptions)
                         }
 
-                        activeModelPath = modelFile.absolutePath
-                        isInitializing = false
+                        synchronized(engineLock) {
+                            llmInference = loadedInference
+                            activeModelPath = modelFile.absolutePath
+                        }
+                        scheduleIdleUnload()
                         android.util.Log.i("OnDeviceLlmEngine", "MediaPipe LLM initialized successfully with ${modelFile.name}!")
                         return@withContext true
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Throwable) {
                         android.util.Log.w("OnDeviceLlmEngine", "Model ${modelFile.name} failed: ${e.message}. Trying next candidate...")
                     }
                 }
 
-                isInitializing = false
                 false
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 android.util.Log.e("OnDeviceLlmEngine", "Failed to initialize LLM: ${e.message}", e)
-                isInitializing = false
                 false
             }
         }
     }
 
     /**
-     * Generates on-device LLM response and streams tokens smoothly to UI.
-     * Prevents double-allocation of 2.6 GB model weights.
+     * Generates on-device LLM response while preserving closing turn markers on truncation.
      */
     fun streamGenerate(prompt: String): Flow<String> = callbackFlow {
-        android.util.Log.i("OnDeviceLlmEngine", "streamGenerate called with prompt length: ${prompt.length}")
+        idleUnloadJob?.cancel()
+        if (!isGemmaEnabledByUser()) {
+            close()
+            return@callbackFlow
+        }
         val ready = if (llmInference == null) initialize() else true
-        val inference = llmInference
+        val inference = synchronized(engineLock) { llmInference }
 
         if (!ready || inference == null) {
             android.util.Log.w("OnDeviceLlmEngine", "LLM inference engine not ready (ready=$ready, inference=$inference)")
@@ -191,15 +242,12 @@ class OnDeviceLlmEngine @Inject constructor(
         }
 
         try {
-            val safePrompt = if (prompt.length > 5500) prompt.take(5500) else prompt
-            android.util.Log.i("OnDeviceLlmEngine", "Calling inference.generateResponseAsync...")
+            val safePrompt = truncatePreservingTurnSuffix(prompt, maxChars = 5500)
             val future = inference.generateResponseAsync(safePrompt) { partialResponse, done ->
                 if (!partialResponse.isNullOrEmpty()) {
-                    android.util.Log.i("OnDeviceLlmEngine", "Received token chunk (${partialResponse.length} chars)")
                     trySend(partialResponse)
                 }
                 if (done) {
-                    android.util.Log.i("OnDeviceLlmEngine", "Generation complete!")
                     close()
                 }
             }
@@ -207,18 +255,36 @@ class OnDeviceLlmEngine @Inject constructor(
                 try {
                     future.cancel(true)
                 } catch (_: Exception) {}
+                scheduleIdleUnload()
             }
         } catch (e: Throwable) {
-            android.util.Log.e("OnDeviceLlmEngine", "Error generating response: ${e.message}", e)
+            scheduleIdleUnload()
             close(e)
         }
     }.flowOn(Dispatchers.Default)
 
+    private fun truncatePreservingTurnSuffix(prompt: String, maxChars: Int): String {
+        if (prompt.length <= maxChars) return prompt
+        val gemma2Suffix = "<end_of_turn>\n<start_of_turn>model\n"
+        val gemma4Suffix = "<turn|>\n<|turn>model\n"
+        val suffix = when {
+            prompt.endsWith(gemma2Suffix) -> gemma2Suffix
+            prompt.endsWith(gemma4Suffix) -> gemma4Suffix
+            else -> ""
+        }
+        val bodyLimit = (maxChars - suffix.length).coerceAtLeast(100)
+        return prompt.take(bodyLimit) + suffix
+    }
+
     fun unload() {
-        try {
-            llmInference?.close()
-        } catch (_: Exception) {}
-        llmInference = null
-        activeModelPath = null
+        idleUnloadJob?.cancel()
+        idleUnloadJob = null
+        synchronized(engineLock) {
+            try {
+                llmInference?.close()
+            } catch (_: Exception) {}
+            llmInference = null
+            activeModelPath = null
+        }
     }
 }

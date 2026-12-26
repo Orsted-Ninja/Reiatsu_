@@ -42,6 +42,49 @@ object FileActionHelper {
         }
     }
 
+    fun shareFiles(context: Context, files: List<FileItem>) {
+        val uris = ArrayList<Uri>(files.size)
+        for (item in files) {
+            val f = File(item.path)
+            if (!f.exists()) continue
+            val uri = try {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
+            } catch (_: Exception) {
+                Uri.fromFile(f)
+            }
+            uris.add(uri)
+        }
+        if (uris.isEmpty()) {
+            Toast.makeText(context, "No readable files available to share", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        try {
+            val intent = if (uris.size == 1) {
+                val mime = getMimeType(File(files.first { File(it.path).exists() }.path))
+                Intent(Intent.ACTION_SEND).apply {
+                    type = mime
+                    putExtra(Intent.EXTRA_STREAM, uris.first())
+                }
+            } else {
+                Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                    type = "*/*"
+                    putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                }
+            }.apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(
+                Intent.createChooser(intent, "Share ${uris.size} file(s)...").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        } catch (e: Exception) {
+            Toast.makeText(context, "Cannot share files: ${e.localizedMessage ?: "Unknown error"}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun getMimeType(file: File): String {
         val ext = file.extension.lowercase()
         val fromMap = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)

@@ -17,6 +17,12 @@ interface FaceClusterDao {
     @Query("UPDATE face_clusters SET personClusterId = :clusterId WHERE id = :id")
     suspend fun updateClusterId(id: Long, clusterId: Int)
 
+    @Query("UPDATE face_clusters SET personClusterId = :clusterId, personName = :personName WHERE id IN (:ids)")
+    suspend fun updateClusterBatch(ids: List<Long>, clusterId: Int, personName: String?)
+
+    @Query("DELETE FROM face_clusters WHERE imagePath = :path")
+    suspend fun deleteByPath(path: String)
+
     @Query("SELECT DISTINCT personClusterId FROM face_clusters WHERE personClusterId != -1 ORDER BY personClusterId ASC")
     suspend fun getAllPersonClusterIds(): List<Int>
 

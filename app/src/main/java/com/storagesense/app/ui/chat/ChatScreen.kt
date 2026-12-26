@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -55,6 +56,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import com.storagesense.app.ui.settings.SettingsScreen
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -141,6 +146,9 @@ fun ChatScreen(
             }
             override fun onError(error: Int) {
                 isListening = false
+                if (error != android.speech.SpeechRecognizer.ERROR_NO_MATCH && error != android.speech.SpeechRecognizer.ERROR_CLIENT) {
+                    Toast.makeText(context, "Voice recognition error ($error)", Toast.LENGTH_SHORT).show()
+                }
             }
             override fun onResults(results: Bundle?) {
                 isListening = false
@@ -148,7 +156,7 @@ fun ChatScreen(
                 if (!matches.isNullOrEmpty()) {
                     val spoken = matches[0].trim()
                     if (spoken.isNotEmpty()) {
-                        inputText = if (inputText.isBlank()) spoken else "$inputText $spoken"
+                        inputText = spoken
                     }
                 }
             }
@@ -210,7 +218,8 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(uiState.messages.size) {
+    val lastMessageLen = uiState.messages.lastOrNull()?.text?.length ?: 0
+    LaunchedEffect(uiState.messages.size, lastMessageLen) {
         if (uiState.messages.isNotEmpty()) {
             listState.animateScrollToItem(uiState.messages.size - 1)
         }
@@ -220,10 +229,10 @@ fun ChatScreen(
 
     val recommendedHeuristics = remember {
         listOf(
-            Pair("Cache Cleanup • 2.4 GB", Icons.Default.CleaningServices),
-            Pair("Duplicate Clusters", Icons.Default.Refresh),
-            Pair("Large Media > 1 GB", Icons.Default.VideoLibrary),
-            Pair("Inspect Archives", Icons.Default.FolderZip),
+            Pair("Clean unused files", Icons.Default.CleaningServices),
+            Pair("Find duplicate files", Icons.Default.Refresh),
+            Pair("Find large videos", Icons.Default.VideoLibrary),
+            Pair("Find archives", Icons.Default.FolderZip),
             Pair("What is taking up space?", Icons.Default.AutoAwesome)
         )
     }
@@ -232,6 +241,7 @@ fun ChatScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(VaultBackground)
+            .imePadding()
     ) {
         // Ambient Gilt Radiance at the top of the canvas
         Box(
@@ -332,7 +342,7 @@ fun ChatScreen(
                                 textAlign = TextAlign.Center
                             )
 
-                            Spacer(modifier = Modifier.height(8.dp))
+                                Spacer(modifier = Modifier.height(8.dp))
 
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -350,7 +360,7 @@ fun ChatScreen(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "ON-DEVICE NEURAL ENGINE ACTIVE • ENCRYPTED VAULT",
+                                    text = "100% ON-DEVICE • ZERO CLOUD",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = VaultOutline
                                 )
@@ -421,11 +431,11 @@ fun ChatScreen(
                             verticalArrangement = Arrangement.spacedBy(16.dp),
                             contentPadding = PaddingValues(top = 12.dp, bottom = 16.dp)
                         ) {
-                            items(uiState.messages) { message ->
+                            items(uiState.messages, key = { it.id }) { message ->
                                 VaultChatMessageItem(
                                     message = message,
                                     onFileClick = { file -> selectedFileForDetail = file },
-                                    onActionProposalClick = { proposal -> viewModel.onConfirmAction(proposal) },
+                                    onActionProposalClick = { proposal -> viewModel.openPendingProposal(proposal) },
                                     onDeleteFile = { file -> viewModel.requestDeleteFile(file) },
                                     onOpenInApp = { file -> previewingFile = file },
                                     onSummarizeFile = { file -> viewModel.summarizeFile(file) }
@@ -453,41 +463,6 @@ fun ChatScreen(
                                         )
                                     }
                                 }
-                            }
-                        }
-                    }
-                }
-
-                // Recommended Heuristics Quick Pills when in active chat
-                if (hasUserMessages) {
-                    LazyRow(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(recommendedHeuristics) { (title, icon) ->
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(20.dp))
-                                    .background(VaultSurfaceContainerHigh.copy(alpha = 0.85f))
-                                    .border(1.dp, VaultOutlineVariant.copy(alpha = 0.5f), RoundedCornerShape(20.dp))
-                                    .clickable { viewModel.onSendMessage(title) }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = icon,
-                                    contentDescription = null,
-                                    tint = VaultPrimary,
-                                    modifier = Modifier.size(13.dp)
-                                )
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Text(
-                                    text = title,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = VaultOnSurfaceVariant
-                                )
                             }
                         }
                     }
@@ -604,7 +579,7 @@ fun ChatScreen(
             onDismissRequest = { showSettingsSheet = false },
             containerColor = VaultBackground
         ) {
-            SettingsScreen()
+            SettingsScreen(embedInSheet = true)
         }
     }
 
@@ -613,7 +588,10 @@ fun ChatScreen(
         FileDetailSheet(
             file = file,
             onDismiss = { selectedFileForDetail = null },
-            onDeleteRequest = { f -> viewModel.deleteFileDirectly(f) },
+            onDeleteRequest = { f ->
+                selectedFileForDetail = null
+                viewModel.requestDeleteFile(f)
+            },
             onViewInApp = { f ->
                 selectedFileForDetail = null
                 previewingFile = f
@@ -625,7 +603,11 @@ fun ChatScreen(
     previewingFile?.let { file ->
         UniversalFileViewer(
             file = file,
-            onDismiss = { previewingFile = null }
+            onDismiss = { previewingFile = null },
+            onDelete = { target ->
+                previewingFile = null
+                viewModel.requestDeleteFile(target)
+            }
         )
     }
 }
@@ -668,7 +650,7 @@ fun VaultChatMessageItem(
                 }
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
-                    text = "VERIFIED BIOMETRIC CONTEXT",
+                    text = "YOU",
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
                     color = VaultOutline.copy(alpha = 0.65f),
                     modifier = Modifier.padding(end = 4.dp)
@@ -705,8 +687,11 @@ fun VaultChatMessageItem(
                         Spacer(modifier = Modifier.width(10.dp))
 
                         Column {
+                            val formattedBody = remember(message.text) {
+                                formatInlineMarkdown(message.text)
+                            }
                             Text(
-                                text = message.text,
+                                text = formattedBody,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = VaultOnSurface,
                                 lineHeight = 21.sp
@@ -783,5 +768,39 @@ fun VaultChatMessageItem(
                 )
             }
         }
+    }
+}
+
+private val INLINE_MD_REGEX = Regex("\\*\\*(.+?)\\*\\*|\\*(.+?)\\*")
+
+private fun formatInlineMarkdown(raw: String): AnnotatedString = buildAnnotatedString {
+    val cleaned = raw
+        .replace("<b>", "")
+        .replace("</b>", "")
+        .lines()
+        .joinToString("\n") { line ->
+            val trimmedStart = line.trimStart()
+            if (trimmedStart.startsWith("> ")) trimmedStart.removePrefix("> ") else line
+        }
+    var lastIndex = 0
+    for (match in INLINE_MD_REGEX.findAll(cleaned)) {
+        if (match.range.first > lastIndex) {
+            append(cleaned.substring(lastIndex, match.range.first))
+        }
+        val boldGroup = match.groupValues[1]
+        val italicGroup = match.groupValues[2]
+        if (boldGroup.isNotEmpty()) {
+            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                append(boldGroup)
+            }
+        } else {
+            withStyle(SpanStyle(fontStyle = FontStyle.Italic, color = VaultOnSurfaceVariant)) {
+                append(italicGroup)
+            }
+        }
+        lastIndex = match.range.last + 1
+    }
+    if (lastIndex < cleaned.length) {
+        append(cleaned.substring(lastIndex))
     }
 }

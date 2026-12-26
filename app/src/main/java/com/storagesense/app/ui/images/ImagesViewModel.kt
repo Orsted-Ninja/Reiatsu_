@@ -4,18 +4,32 @@ import android.content.Context
 import android.provider.MediaStore
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.storagesense.app.action.ActionEngine
 import com.storagesense.app.ai.face.FaceClusterEntity
+import com.storagesense.app.ai.face.FaceClusterHelper
 import com.storagesense.app.ai.face.FaceClusterer
 import com.storagesense.app.ai.face.FaceDetectionEngine
 import com.storagesense.app.ai.vision.ImageAnalyzer
+import com.storagesense.app.ai.vision.ImageCategoryClassifier
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.atomic.AtomicInteger
 import com.storagesense.app.data.local.room.FaceClusterDao
+import com.storagesense.app.data.local.room.SearchDao
+import com.storagesense.app.domain.model.ActionProposal
 import com.storagesense.app.domain.model.FileCategory
 import com.storagesense.app.domain.model.FileItem
 import com.storagesense.app.domain.repository.FileRepository
+import com.storagesense.app.domain.repository.SearchRepository
+import com.storagesense.app.indexing.IndexingPipeline
 import com.storagesense.app.indexing.ScanPhase
 import com.storagesense.app.indexing.StorageIndexManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +37,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import java.io.File
@@ -43,11 +59,15 @@ data class PersonCluster(
 class ImagesViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val fileRepository: FileRepository,
+    private val searchRepository: SearchRepository,
+    private val searchDao: SearchDao,
     private val imageAnalyzer: ImageAnalyzer,
     private val storageIndexManager: StorageIndexManager,
     private val faceClusterDao: FaceClusterDao,
     private val faceDetectionEngine: FaceDetectionEngine,
-    private val faceClusterer: FaceClusterer
+    private val faceClusterer: FaceClusterer,
+    private val actionEngine: ActionEngine,
+    private val indexingPipeline: IndexingPipeline
 ) : ViewModel() {
 
     private val _images = MutableStateFlow<List<FileItem>>(emptyList())
@@ -71,16 +91,34 @@ class ImagesViewModel @Inject constructor(
     private val _faceScanProgress = MutableStateFlow("")
     val faceScanProgress: StateFlow<String> = _faceScanProgress.asStateFlow()
 
+    private val _selectedPaths = MutableStateFlow<Set<String>>(emptySet())
+    val selectedPaths: StateFlow<Set<String>> = _selectedPaths.asStateFlow()
+
+    private val _pendingActionProposal = MutableStateFlow<ActionProposal?>(null)
+    val pendingActionProposal: StateFlow<ActionProposal?> = _pendingActionProposal.asStateFlow()
+
+    private val _detailText = MutableStateFlow<String?>(null)
+    val detailText: StateFlow<String?> = _detailText.asStateFlow()
+
+    private val _isExtractingText = MutableStateFlow(false)
+    val isExtractingText: StateFlow<Boolean> = _isExtractingText.asStateFlow()
+
+    private val _actionMessage = MutableStateFlow<String?>(null)
+    val actionMessage: StateFlow<String?> = _actionMessage.asStateFlow()
+
     @Volatile
     private var cachedAllImages: List<FileItem> = emptyList()
 
+    private val cacheMutex = Mutex()
+    private var loadImagesJob: Job? = null
+    private var filterJob: Job? = null
     private var classificationJob: Job? = null
 
     init {
         loadImages()
         loadFaceClusters()
 
-        // Reactively reload whenever storage index manager completes or updates
+        // Reactively reload whenever storage index manager completes or actions mutate files
         viewModelScope.launch {
             storageIndexManager.progress.collect { prog ->
                 if (!prog.isRunning && prog.phase == ScanPhase.COMPLETED) {
@@ -89,25 +127,31 @@ class ImagesViewModel @Inject constructor(
                 }
             }
         }
+        viewModelScope.launch {
+            actionEngine.actionEvents.collect {
+                loadImages()
+                loadFaceClusters()
+            }
+        }
     }
 
     fun loadImages() {
-        viewModelScope.launch {
+        loadImagesJob?.cancel()
+        loadImagesJob = viewModelScope.launch {
             val imageFiles = withContext(Dispatchers.IO) {
                 val dbAll = fileRepository.getAllFiles()
                 val dbImages = dbAll.filter { it.category == FileCategory.IMAGE_PHOTO || it.category == FileCategory.IMAGE_SCREENSHOT }
                 if (dbImages.isNotEmpty()) {
                     dbImages.sortedByDescending { it.lastModifiedEpochMs }
                 } else {
-                    // Instant fallback: load directly from MediaStore so Images tab is NEVER empty
                     queryMediaStoreImages()
                 }
             }
 
-            cachedAllImages = imageFiles
+            cacheMutex.withLock {
+                cachedAllImages = imageFiles
+            }
             filterAndDisplay(_selectedCategory.value)
-
-            // Auto-trigger background classification on newest unclassified images
             startBackgroundClassification(imageFiles)
         }
     }
@@ -157,67 +201,84 @@ class ImagesViewModel @Inject constructor(
         if (_isFaceScanning.value) return
         viewModelScope.launch(Dispatchers.Default) {
             _isFaceScanning.value = true
-            _faceScanProgress.value = "Starting face scan..."
-
-            val photos = cachedAllImages.take(200)
-            var newFacesFound = 0
-            val total = photos.size
-
-            for ((idx, photo) in photos.withIndex()) {
-                val file = File(photo.path)
-                if (!file.exists() || !file.canRead() || faceClusterDao.hasFaceForPath(file.absolutePath)) continue
-
-                if (idx % 3 == 0) {
-                    _faceScanProgress.value = "Scanning photo ${idx + 1} of $total..."
+            _faceScanProgress.value = "Preparing face recognition..."
+            try {
+                withContext(Dispatchers.IO) {
+                    FaceClusterHelper.ensureV2ResetIfNeeded(context, faceClusterDao)
                 }
 
-                val detectedFaces = faceDetectionEngine.detectFacesInFile(file)
-                for (face in detectedFaces) {
-                    val buffer = ByteBuffer.allocate(face.embedding.size * 4)
-                    buffer.asFloatBuffer().put(face.embedding)
-                    faceClusterDao.insertFace(
-                        FaceClusterEntity(
-                            imagePath = file.absolutePath,
-                            faceEmbedding = buffer.array(),
-                            personClusterId = -1,
-                            thumbnailPath = face.thumbnailPath
-                        )
-                    )
-                    newFacesFound++
+                // Skip screenshots, stickers, and images already verified to have no faces; prioritize Camera/Pictures first
+                val photos = cachedAllImages
+                    .filter { file ->
+                        ImageCategoryClassifier.isWorthAnalyzing(file) &&
+                            !ImageCategoryClassifier.isScreenshot(file) &&
+                            !ImageCategoryClassifier.isNonPhotoFace(file.imageLabels, file.name, file.path) &&
+                            !(ImageCategoryClassifier.SCANNED_MARKER in file.imageLabels && !file.hasFaces)
+                    }
+                    .sortedByDescending { file ->
+                        val p = file.path.lowercase()
+                        when {
+                            p.contains("/dcim/") || p.contains("/camera/") -> 100
+                            p.contains("/pictures/") -> 60
+                            p.contains("/whatsapp") -> 40
+                            else -> 10
+                        }
+                    }
+                    .take(1500)
+
+                val newFacesFound = AtomicInteger(0)
+                val scannedCount = AtomicInteger(0)
+                val total = photos.size
+                val semaphore = Semaphore(4)
+
+                coroutineScope {
+                    photos.map { photo ->
+                        async {
+                            semaphore.withPermit {
+                                val file = File(photo.path)
+                                if (file.exists() && file.canRead() && !faceClusterDao.hasFaceForPath(file.absolutePath)) {
+                                    val detectedFaces = faceDetectionEngine.detectFacesInFile(file)
+                                    for (face in detectedFaces) {
+                                        val buffer = ByteBuffer.allocate(face.embedding.size * 4)
+                                        buffer.asFloatBuffer().put(face.embedding)
+                                        faceClusterDao.insertFace(
+                                            FaceClusterEntity(
+                                                imagePath = file.absolutePath,
+                                                faceEmbedding = buffer.array(),
+                                                personClusterId = -1,
+                                                thumbnailPath = face.thumbnailPath
+                                            )
+                                        )
+                                        newFacesFound.incrementAndGet()
+                                    }
+                                }
+                                val done = scannedCount.incrementAndGet()
+                                if (done % 10 == 0 || done == total) {
+                                    _faceScanProgress.value = "Scanning $done / $total photos..."
+                                }
+                            }
+                        }
+                    }.awaitAll()
                 }
 
-                if (newFacesFound > 0 && newFacesFound % 10 == 0) {
+                if (newFacesFound.get() > 0 || _peopleClusters.value.isEmpty()) {
+                    _faceScanProgress.value = "Grouping people..."
                     clusterAllFacesInternal()
                     loadFaceClusters()
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            } finally {
+                _isFaceScanning.value = false
+                _faceScanProgress.value = ""
+                filterAndDisplay(_selectedCategory.value)
             }
-
-            _faceScanProgress.value = "Grouping faces into people..."
-            clusterAllFacesInternal()
-            loadFaceClusters()
-
-            _isFaceScanning.value = false
-            _faceScanProgress.value = ""
-            filterAndDisplay(_selectedCategory.value)
         }
     }
 
     private suspend fun clusterAllFacesInternal() {
-        val allFaces = faceClusterDao.getAllFaces()
-        if (allFaces.isEmpty()) return
-
-        val floatEmbeddings = allFaces.map { entity ->
-            val buffer = ByteBuffer.wrap(entity.faceEmbedding).order(ByteOrder.BIG_ENDIAN).asFloatBuffer()
-            val array = FloatArray(buffer.capacity())
-            buffer.get(array)
-            Pair(entity.id, array)
-        }
-        val clusters = faceClusterer.clusterFaces(floatEmbeddings)
-        for ((clusterId, faceIds) in clusters) {
-            for (id in faceIds) {
-                faceClusterDao.updateClusterId(id, clusterId)
-            }
-        }
+        FaceClusterHelper.clusterAndPersist(faceClusterDao, faceClusterer)
     }
 
     private fun queryMediaStoreImages(): List<FileItem> {
@@ -275,12 +336,15 @@ class ImagesViewModel @Inject constructor(
         _selectedCategory.value = category
         if (category != "People") {
             _selectedPersonClusterId.value = null
+        } else if (_peopleClusters.value.isEmpty() && !_isFaceScanning.value) {
+            startFaceScan()
         }
         filterAndDisplay(category)
     }
 
     private fun filterAndDisplay(category: String) {
-        viewModelScope.launch(Dispatchers.Default) {
+        filterJob?.cancel()
+        filterJob = viewModelScope.launch(Dispatchers.Default) {
             val filtered = filterImages(cachedAllImages, category)
             _images.value = filtered
         }
@@ -290,8 +354,8 @@ class ImagesViewModel @Inject constructor(
         classificationJob?.cancel()
         classificationJob = viewModelScope.launch(Dispatchers.Default) {
             val toClassify = images
-                .take(150)
-                .filter { it.imageLabels.isEmpty() && !it.hasFaces }
+                .filter { ImageCategoryClassifier.isWorthAnalyzing(it) && !ImageCategoryClassifier.hasBeenScanned(it) }
+                .take(1000)
 
             if (toClassify.isEmpty()) {
                 _isClassifying.value = false
@@ -299,109 +363,65 @@ class ImagesViewModel @Inject constructor(
             }
 
             _isClassifying.value = true
-            var updatedCount = 0
+            try {
+                val updatedCount = AtomicInteger(0)
+                val updatedMap = java.util.concurrent.ConcurrentHashMap<String, FileItem>()
+                val semaphore = Semaphore(4)
 
-            for (item in toClassify) {
-                if (!isActive) break
-
-                val vision = imageAnalyzer.analyzeImage(item.path)
-                if (vision.labels.isNotEmpty() || vision.hasFaces) {
-                    val updated = item.copy(
-                        imageLabels = vision.labels,
-                        hasFaces = vision.hasFaces
-                    )
-                    withContext(Dispatchers.IO) {
-                        fileRepository.insertOrUpdate(updated)
-                    }
-
-                    // Update memory cache
-                    cachedAllImages = cachedAllImages.map {
-                        if (it.path == updated.path) updated else it
-                    }
-                    updatedCount++
-
-                    if (updatedCount % 4 == 0) {
-                        filterAndDisplay(_selectedCategory.value)
-                    }
+                coroutineScope {
+                    toClassify.map { item ->
+                        async {
+                            if (!isActive) return@async
+                            semaphore.withPermit {
+                                val vision = imageAnalyzer.analyzeImage(item.path)
+                                if (vision.labels.isNotEmpty() || vision.hasFaces) {
+                                    val updated = item.copy(
+                                        imageLabels = vision.labels,
+                                        hasFaces = vision.hasFaces
+                                    )
+                                    withContext(Dispatchers.IO) {
+                                        val realId = if (updated.id != 0L) updated.id else fileRepository.insertOrUpdate(updated)
+                                        if (updated.id != 0L) {
+                                            fileRepository.insertOrUpdate(updated)
+                                        }
+                                        val visibleLabels = vision.labels.filterNot { it.startsWith("_") }
+                                        val ftsPayload = listOf(vision.ocrText, visibleLabels.joinToString(" "))
+                                            .filter { it.isNotBlank() }
+                                            .joinToString(" ")
+                                        if (ftsPayload.isNotBlank() && realId != 0L) {
+                                            searchDao.indexImageOcr(realId, updated.name, ftsPayload)
+                                        }
+                                        if (vision.ocrText.isNotBlank() && realId != 0L) {
+                                            searchRepository.indexImage(realId, vision.ocrText, null)
+                                        }
+                                    }
+                                    updatedMap[updated.path] = updated
+                                    val count = updatedCount.incrementAndGet()
+                                    if (count % 24 == 0) {
+                                        cacheMutex.withLock {
+                                            cachedAllImages = cachedAllImages.map { updatedMap[it.path] ?: it }
+                                        }
+                                        filterAndDisplay(_selectedCategory.value)
+                                    }
+                                }
+                            }
+                        }
+                    }.awaitAll()
                 }
-                yield()
+
+                if (updatedMap.isNotEmpty()) {
+                    cacheMutex.withLock {
+                        cachedAllImages = cachedAllImages.map { updatedMap[it.path] ?: it }
+                    }
+                    filterAndDisplay(_selectedCategory.value)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            } finally {
+                _isClassifying.value = false
             }
-
-            if (updatedCount % 4 != 0) {
-                filterAndDisplay(_selectedCategory.value)
-            }
-            _isClassifying.value = false
         }
-    }
-
-    private val peopleKeywords = setOf(
-        "person", "human", "people", "man", "men", "woman", "women", "child", "children",
-        "boy", "boys", "girl", "girls", "face", "selfie", "portrait", "smile", "smiling",
-        "crowd", "player", "players", "model", "baby", "toddler", "bride", "groom", "lady", "gentleman"
-    )
-
-    private val petKeywords = setOf(
-        "pet", "pets", "dog", "dogs", "cat", "cats", "puppy", "kitten", "animal", "animals",
-        "bird", "birds", "carnivore", "canidae", "felidae", "mammal", "mammals", "fauna",
-        "whiskers", "snout", "tail", "fish", "hound", "terrier", "horse", "equine", "reptile"
-    )
-
-    private val foodKeywords = setOf(
-        "food", "dish", "cuisine", "meal", "snack", "dessert", "breakfast", "lunch", "dinner",
-        "fruit", "vegetable", "produce", "pizza", "burger", "sandwich", "salad", "bread",
-        "cake", "curry", "rice", "meat", "chicken", "beef", "pork", "seafood", "drink",
-        "coffee", "tea", "beverage", "soup", "noodle", "noodles", "pasta", "biryani",
-        "pastry", "baking", "bakery", "sweetness", "delicacy", "ingredient", "recipe"
-    )
-
-    private val foodPhrases = setOf(
-        "fast food", "junk food", "baked goods"
-    )
-
-    private val vehicleKeywords = setOf(
-        "vehicle", "vehicles", "car", "cars", "automobile", "automobiles", "automotive",
-        "truck", "trucks", "bus", "buses", "van", "vans", "motorcycle", "motorcycles",
-        "scooter", "scooters", "bicycle", "bicycles", "bike", "bikes", "train", "trains",
-        "airplane", "aircraft", "aeroplane", "boat", "boats", "ship", "ships", "aviation",
-        "tire", "tires", "tyre", "tyres"
-    )
-
-    private val vehiclePhrases = setOf(
-        "motor vehicle", "mode of transport", "auto part"
-    )
-
-    private val natureKeywords = setOf(
-        "nature", "landscape", "tree", "trees", "plant", "plants", "flora", "flower",
-        "flowers", "grass", "forest", "forests", "mountain", "mountains", "sky", "cloud",
-        "clouds", "water", "river", "rivers", "lake", "lakes", "sea", "ocean", "beach",
-        "beaches", "sunset", "sunrise", "sunlight", "wilderness", "outdoor", "leaf",
-        "leaves", "twig", "branch", "branches", "rock", "rocks", "scenery", "field", "garden"
-    )
-
-    private val naturePhrases = setOf(
-        "natural landscape"
-    )
-
-    private val textKeywords = setOf(
-        "text", "document", "documents", "font", "paper", "newspaper", "book", "books",
-        "receipt", "receipts", "invoice", "invoices", "handwriting", "poster", "posters",
-        "publication", "whiteboard", "signage", "diagram", "number", "presentation",
-        "ticket", "tickets", "bill", "bills", "letter", "note", "blackboard", "writing",
-        "flyer", "brochure", "calendar"
-    )
-
-    private fun matchesCategory(
-        labels: List<String>,
-        keywords: Set<String>,
-        phrases: Set<String> = emptySet()
-    ): Boolean {
-        for (label in labels) {
-            val lower = label.lowercase().trim()
-            if (phrases.any { lower.contains(it) }) return true
-            val tokens = lower.split(Regex("[^a-zA-Z0-9]+")).filter { it.isNotBlank() }
-            if (tokens.any { it in keywords }) return true
-        }
-        return false
     }
 
     private fun filterImages(allFiles: List<FileItem>, category: String): List<FileItem> {
@@ -418,57 +438,103 @@ class ImagesViewModel @Inject constructor(
                         allFiles
                     }
                 } else {
-                    allFiles.filter { file ->
-                        file.hasFaces || matchesCategory(file.imageLabels, peopleKeywords) ||
-                        file.name.contains("selfie", ignoreCase = true) ||
-                        file.name.contains("portrait", ignoreCase = true) ||
-                        file.path.contains("selfie", ignoreCase = true) ||
-                        file.path.contains("portrait", ignoreCase = true)
-                    }
+                    allFiles.filter { ImageCategoryClassifier.matchesCategory(it, "People") }
                 }
             }
-            "Screenshot" -> allFiles.filter { file ->
-                file.category == FileCategory.IMAGE_SCREENSHOT ||
-                file.path.contains("screenshot", ignoreCase = true) ||
-                file.name.contains("screenshot", ignoreCase = true) ||
-                file.imageLabels.any { label ->
-                    val lower = label.lowercase().trim()
-                    lower.contains("screenshot") || lower.contains("software") ||
-                    lower.contains("web page") || lower.contains("operating system") ||
-                    lower.contains("display device") || lower.contains("user interface")
-                }
-            }
-            "Pet" -> allFiles.filter { file ->
-                matchesCategory(file.imageLabels, petKeywords) ||
-                file.name.contains("dog", ignoreCase = true) ||
-                file.name.contains("cat", ignoreCase = true) ||
-                file.name.contains("pet", ignoreCase = true)
-            }
-            "Food" -> allFiles.filter { file ->
-                matchesCategory(file.imageLabels, foodKeywords, foodPhrases) ||
-                file.name.contains("food", ignoreCase = true) ||
-                file.name.contains("recipe", ignoreCase = true)
-            }
-            "Vehicle" -> allFiles.filter { file ->
-                matchesCategory(file.imageLabels, vehicleKeywords, vehiclePhrases) ||
-                file.name.contains("car", ignoreCase = true) ||
-                file.name.contains("bike", ignoreCase = true)
-            }
-            "Nature" -> allFiles.filter { file ->
-                matchesCategory(file.imageLabels, natureKeywords, naturePhrases)
-            }
-            "Text" -> allFiles.filter { file ->
-                matchesCategory(file.imageLabels, textKeywords) ||
-                file.name.contains("doc", ignoreCase = true) ||
-                file.name.contains("receipt", ignoreCase = true) ||
-                file.name.contains("invoice", ignoreCase = true) ||
-                file.name.contains("bill", ignoreCase = true) ||
-                file.name.contains("scan", ignoreCase = true) ||
-                file.name.contains("note", ignoreCase = true) ||
-                file.name.contains("aadhar", ignoreCase = true) ||
-                file.name.contains("pan", ignoreCase = true)
-            }
-            else -> allFiles
+            else -> allFiles.filter { ImageCategoryClassifier.matchesCategory(it, category) }
         }
+    }
+
+    fun toggleSelection(path: String) {
+        val cur = _selectedPaths.value
+        _selectedPaths.value = if (path in cur) cur - path else cur + path
+    }
+
+    fun selectAllVisible() {
+        _selectedPaths.value = _images.value.map { it.path }.toSet()
+    }
+
+    fun clearSelection() {
+        _selectedPaths.value = emptySet()
+    }
+
+    fun requestTrashSelected() {
+        val paths = _selectedPaths.value
+        val targets = _images.value.filter { it.path in paths }
+        if (targets.isEmpty()) return
+        _pendingActionProposal.value = actionEngine.proposeTrash(targets, "Move ${targets.size} selected photo(s) to Trash")
+    }
+
+    fun requestTrashSingle(file: FileItem) {
+        _pendingActionProposal.value = actionEngine.proposeTrash(listOf(file), "Move ${file.name} to Trash")
+    }
+
+    fun dismissPendingAction() {
+        _pendingActionProposal.value = null
+    }
+
+    fun confirmPendingAction(proposal: ActionProposal) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { actionEngine.executeAction(proposal) }
+            val trashedPaths = proposal.targetFiles.map { it.path }.toSet()
+            _pendingActionProposal.value = null
+            _selectedPaths.value = _selectedPaths.value - trashedPaths
+            cacheMutex.withLock {
+                cachedAllImages = cachedAllImages.filterNot { it.path in trashedPaths }
+            }
+            _actionMessage.value = "${res.message} (staged in trash)"
+            filterAndDisplay(_selectedCategory.value)
+            loadFaceClusters()
+        }
+    }
+
+    fun togglePin(file: FileItem) {
+        viewModelScope.launch {
+            val newPinned = !file.isImportant
+            withContext(Dispatchers.IO) {
+                val id = if (file.id != 0L) file.id else fileRepository.insertOrUpdate(file.copy(isImportant = newPinned))
+                if (id != 0L) {
+                    fileRepository.setImportant(id, newPinned)
+                }
+            }
+            cacheMutex.withLock {
+                cachedAllImages = cachedAllImages.map { if (it.path == file.path) it.copy(isImportant = newPinned) else it }
+            }
+            _actionMessage.value = if (newPinned) "Pinned ${file.name}" else "Unpinned ${file.name}"
+            filterAndDisplay(_selectedCategory.value)
+        }
+    }
+
+    fun prepareDetailForFile(file: FileItem) {
+        _detailText.value = null
+        _isExtractingText.value = false
+        if (file.id <= 0L) return
+        viewModelScope.launch {
+            val cached = withContext(Dispatchers.IO) { searchRepository.getStoredTextForFile(file.id) }
+            if (!cached.isNullOrBlank() && cached != file.name) {
+                _detailText.value = cached
+            }
+        }
+    }
+
+    fun extractDetailText(file: FileItem) {
+        if (_isExtractingText.value) return
+        _isExtractingText.value = true
+        viewModelScope.launch {
+            val text = try {
+                indexingPipeline.getOrExtractReadableText(file)
+            } catch (_: Exception) {
+                ""
+            }
+            _isExtractingText.value = false
+            _detailText.value = text.ifBlank { null }
+            if (text.isBlank()) {
+                _actionMessage.value = "No readable text found in ${file.name}"
+            }
+        }
+    }
+
+    fun dismissActionMessage() {
+        _actionMessage.value = null
     }
 }

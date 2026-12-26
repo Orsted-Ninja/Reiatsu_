@@ -10,5 +10,6 @@ interface SearchRepository {
     suspend fun searchHybrid(query: String, queryVector: FloatArray?, limit: Int = 30): List<SearchResult>
     suspend fun indexDocumentText(fileId: Long, filename: String, textChunks: List<String>, embeddings: List<FloatArray>?)
     suspend fun indexImage(fileId: Long, ocrText: String, clipEmbedding: FloatArray?)
+    suspend fun getStoredTextForFile(fileId: Long): String? = null
     suspend fun removeIndicesForFile(fileId: Long)
 }

@@ -7,25 +7,28 @@ import androidx.room.Query
 import com.storagesense.app.data.local.room.entity.ImageIndexEntity
 
 @Dao
-interface ImageIndexDao {
+abstract class ImageIndexDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertOrUpdate(imageIndex: ImageIndexEntity): Long
+    abstract suspend fun insertOrUpdate(imageIndex: ImageIndexEntity): Long
 
     @Query("SELECT * FROM image_indices WHERE fileId = :fileId LIMIT 1")
-    suspend fun getByFileId(fileId: Long): ImageIndexEntity?
+    abstract suspend fun getByFileId(fileId: Long): ImageIndexEntity?
 
     @Query("SELECT * FROM image_indices WHERE clipEmbedding IS NOT NULL")
-    suspend fun getAllWithEmbeddings(): List<ImageIndexEntity>
+    abstract suspend fun getAllWithEmbeddings(): List<ImageIndexEntity>
 
-    @Query("SELECT * FROM image_indices WHERE ocrText LIKE '%' || :query || '%'")
-    suspend fun searchOcrText(query: String): List<ImageIndexEntity>
+    @Query("SELECT * FROM image_indices WHERE ocrText LIKE '%' || :escapedQuery || '%' ESCAPE '\\' LIMIT 100")
+    abstract suspend fun searchOcrTextRaw(escapedQuery: String): List<ImageIndexEntity>
+
+    suspend fun searchOcrText(query: String): List<ImageIndexEntity> =
+        searchOcrTextRaw(query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
 
     @Query("SELECT * FROM image_indices WHERE isScreenshot = 1")
-    suspend fun getScreenshots(): List<ImageIndexEntity>
+    abstract suspend fun getScreenshots(): List<ImageIndexEntity>
 
     @Query("SELECT * FROM image_indices WHERE hasHandwrittenNotes = 1")
-    suspend fun getHandwrittenNotes(): List<ImageIndexEntity>
+    abstract suspend fun getHandwrittenNotes(): List<ImageIndexEntity>
 
     @Query("DELETE FROM image_indices WHERE fileId = :fileId")
-    suspend fun deleteForFile(fileId: Long)
+    abstract suspend fun deleteForFile(fileId: Long)
 }

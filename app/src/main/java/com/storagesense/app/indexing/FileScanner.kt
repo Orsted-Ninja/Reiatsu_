@@ -214,7 +214,7 @@ class FileScanner @Inject constructor(
                 }
             } else {
                 RandomAccessFile(file, "r").use { raf ->
-                    val sampleSize = FAST_HASH_SAMPLE_BYTES.toInt().coerceAtMost(length.toInt())
+                    val sampleSize = minOf(FAST_HASH_SAMPLE_BYTES, length).toInt()
                     val buffer = ByteArray(sampleSize)
 
                     // Read head

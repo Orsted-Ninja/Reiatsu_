@@ -17,9 +17,7 @@ object AppModule {
     @Provides
     @Singleton
     fun provideGson(): Gson {
-        return GsonBuilder()
-            .setPrettyPrinting()
-            .create()
+        return GsonBuilder().create()
     }
 
     @Provides

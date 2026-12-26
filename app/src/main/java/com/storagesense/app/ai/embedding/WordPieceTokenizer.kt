@@ -34,6 +34,8 @@ class WordPieceTokenizer(private val vocab: Map<String, Int>) {
         const val SEP_TOKEN = "[SEP]"
         const val UNK_TOKEN = "[UNK]"
         const val MAX_LENGTH = 128
+        private val WORD_SPLIT_REGEX = Regex("\\s+")
+        private val PUNCT_SPLIT_REGEX = Regex("(?<=[\\p{Punct}])|(?=[\\p{Punct}])")
 
         fun loadFromStream(inputStream: InputStream): WordPieceTokenizer {
             val vocabMap = mutableMapOf<String, Int>()
@@ -52,7 +54,6 @@ class WordPieceTokenizer(private val vocab: Map<String, Int>) {
         }
 
         fun createFallbackTokenizer(): WordPieceTokenizer {
-            // Basic fallback vocabulary for essential subwords if vocab.txt asset is omitted
             val map = mutableMapOf<String, Int>()
             map["[PAD]"] = 0
             map["[UNK]"] = 100
@@ -67,11 +68,18 @@ class WordPieceTokenizer(private val vocab: Map<String, Int>) {
     private val sepId = vocab[SEP_TOKEN] ?: 102
     private val unkId = vocab[UNK_TOKEN] ?: 100
 
-    fun tokenize(text: String, maxLen: Int = MAX_LENGTH): TokenizedInput {
+    fun tokenize(text: String, maxLen: Int = MAX_LENGTH, dynamicPad: Boolean = false): TokenizedInput {
         val tokens = mutableListOf<Long>()
         tokens.add(clsId.toLong())
 
-        val words = text.lowercase().split(Regex("[^a-zA-Z0-9]+")).filter { it.isNotBlank() }
+        val rawChunks = text.lowercase().trim().split(WORD_SPLIT_REGEX)
+        val words = ArrayList<String>(rawChunks.size)
+        for (raw in rawChunks) {
+            if (raw.isEmpty()) continue
+            for (part in raw.split(PUNCT_SPLIT_REGEX)) {
+                if (part.isNotBlank()) words.add(part)
+            }
+        }
 
         for (word in words) {
             if (tokens.size >= maxLen - 1) break
@@ -85,11 +93,11 @@ class WordPieceTokenizer(private val vocab: Map<String, Int>) {
         tokens.add(sepId.toLong())
 
         val length = tokens.size
-        val paddedLength = maxLen.coerceAtLeast(length)
+        val targetLength = if (dynamicPad) length.coerceIn(2, maxLen) else maxLen.coerceAtLeast(length)
 
-        val inputIds = LongArray(paddedLength)
-        val attentionMask = LongArray(paddedLength)
-        val tokenTypeIds = LongArray(paddedLength)
+        val inputIds = LongArray(targetLength)
+        val attentionMask = LongArray(targetLength)
+        val tokenTypeIds = LongArray(targetLength)
 
         for (i in 0 until length) {
             inputIds[i] = tokens[i]
@@ -100,6 +108,7 @@ class WordPieceTokenizer(private val vocab: Map<String, Int>) {
     }
 
     private fun tokenizeWord(word: String): List<Long> {
+        if (word.length > 100) return listOf(unkId.toLong())
         val result = mutableListOf<Long>()
         var start = 0
         val len = word.length
@@ -119,9 +128,8 @@ class WordPieceTokenizer(private val vocab: Map<String, Int>) {
             }
 
             if (matchedId == null) {
-                // Character not in vocab, output UNK and advance
-                result.add(unkId.toLong())
-                start++
+                // Standard BERT WordPiece treats any word containing an unknown character as a single [UNK]
+                return listOf(unkId.toLong())
             } else {
                 result.add(matchedId)
                 start = end

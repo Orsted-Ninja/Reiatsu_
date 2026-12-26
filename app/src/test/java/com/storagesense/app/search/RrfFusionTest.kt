@@ -49,5 +49,17 @@ class RrfFusionTest {
         assertTrue(topIds.contains(1L))
         assertTrue(topIds.contains(2L))
         assertTrue(fused.last().file.id == 3L)
+        // Scores must remain monotonically non-increasing without flattening single-list C to top confidence
+        assertTrue(fused.first().score > fused.last().score)
+    }
+
+    @Test
+    fun testWeakSingleListTopResultIsNotInflatedTo100Percent() {
+        val weakOnly = createFile(99L, "weak.pdf")
+        val list1 = listOf(SearchResult(file = weakOnly, score = 0.25f, source = SearchSource.BM25))
+        val list2 = listOf(SearchResult(file = createFile(100L, "other.pdf"), score = 0.40f, source = SearchSource.VECTOR))
+
+        val fused = RrfFusion.fuse(listOf(list1, list2), k = 60)
+        assertTrue(fused.first().score < 0.70f)
     }
 }

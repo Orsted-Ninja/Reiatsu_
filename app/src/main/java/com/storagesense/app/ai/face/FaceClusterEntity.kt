@@ -1,9 +1,16 @@
 package com.storagesense.app.ai.face
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "face_clusters")
+@Entity(
+    tableName = "face_clusters",
+    indices = [
+        Index(value = ["imagePath"]),
+        Index(value = ["personClusterId"])
+    ]
+)
 data class FaceClusterEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val imagePath: String,

@@ -51,9 +51,14 @@ class VectorSearchEngine @Inject constructor(
             .sortedByDescending { it.score }
             .take(limit)
 
-        val results = mutableListOf<SearchResult>()
+        val fileEntityById = HashMap<Long, com.storagesense.app.data.local.room.entity.FileMetadataEntity>(topChunks.size)
+        for (idChunk in topChunks.map { it.fileId }.distinct().chunked(450)) {
+            fileMetadataDao.getByIds(idChunk).forEach { fileEntityById[it.id] = it }
+        }
+
+        val results = ArrayList<SearchResult>(topChunks.size)
         for (sc in topChunks) {
-            val file = fileMetadataDao.getById(sc.fileId) ?: continue
+            val file = fileEntityById[sc.fileId] ?: continue
             val snippet = if (sc.text.length > 200) sc.text.substring(0, 200) + "..." else sc.text
 
             results.add(

@@ -22,10 +22,15 @@ import com.storagesense.app.indexing.IndexProgress
 import com.storagesense.app.indexing.StorageIndexManager
 import com.storagesense.app.ui.util.RecentFilesHelper
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
 
@@ -71,8 +76,9 @@ class ChatViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(ChatUiState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
+    private var activeQueryJob: Job? = null
+
     init {
-        // Initial greeting
         addAssistantMessage(
             "Hello! I am **Reiatsu**, your on-device AI storage assistant.\n\n" +
                     "I understand what's on your phone and help you make sense of it.\n" +
@@ -86,18 +92,23 @@ class ChatViewModel @Inject constructor(
 
         loadStorageOverview()
 
-        // Observe background indexing progress
         viewModelScope.launch {
+            var wasRunning = false
             storageIndexManager.progress.collect { prog ->
-                _uiState.value = _uiState.value.copy(indexProgress = prog)
-                if (!prog.isRunning) {
+                _uiState.update { it.copy(indexProgress = prog) }
+                if (wasRunning && !prog.isRunning) {
                     loadStorageOverview()
                 }
+                wasRunning = prog.isRunning
+            }
+        }
+        viewModelScope.launch {
+            actionEngine.actionEvents.collect {
+                loadStorageOverview()
             }
         }
 
-        // Auto-start scan or fast chunking on launch
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val count = fileRepository.getTotalIndexedCount()
             if (count == 0) {
                 storageIndexManager.startScan()
@@ -118,24 +129,27 @@ class ChatViewModel @Inject constructor(
             text = userText.trim()
         )
 
-        _uiState.value = _uiState.value.copy(
-            messages = _uiState.value.messages + userMsg,
-            isProcessing = true
-        )
+        activeQueryJob?.cancel()
+        _uiState.update { it.copy(messages = it.messages + userMsg, isProcessing = true) }
 
-        viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
                 processIntent(userText.trim())
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 addAssistantMessage("Sorry, I encountered an error processing your request: ${e.localizedMessage}")
             } finally {
-                _uiState.value = _uiState.value.copy(isProcessing = false)
+                if (activeQueryJob === coroutineContext[Job]) {
+                    _uiState.update { it.copy(isProcessing = false) }
+                }
             }
         }
+        activeQueryJob = job
     }
 
     private suspend fun processIntent(userInput: String) {
-        val intent = intentParser.parse(userInput)
+        val intent = intentParser.parse(userInput, useLlm = false)
 
         when (intent) {
             is StorageIntent.Audit -> {
@@ -380,28 +394,49 @@ class ChatViewModel @Inject constructor(
         }
     }
 
+    fun openPendingProposal(proposal: ActionProposal) {
+        _uiState.update { it.copy(pendingApproval = proposal) }
+    }
+
     fun onConfirmAction(proposal: ActionProposal) {
         viewModelScope.launch {
-            _uiState.value = _uiState.value.copy(pendingApproval = null, isProcessing = true)
-            val result = executeActionUseCase.execute(proposal)
-
-            addAssistantMessage(
-                "${result.message}\n" + if (result.undoAvailable) "\n*You can undo this action anytime.*" else ""
-            )
-            _uiState.value = _uiState.value.copy(isProcessing = false)
+            _uiState.update { it.copy(pendingApproval = null, isProcessing = true) }
+            try {
+                val result = withContext(Dispatchers.IO) { executeActionUseCase.execute(proposal) }
+                val removedPaths = proposal.targetFiles.map { it.path }.toSet()
+                _uiState.update { state ->
+                    val cleanedMessages = state.messages.map { msg ->
+                        val nextPending = if (msg.pendingAction?.actionId == proposal.actionId) null else msg.pendingAction
+                        val nextResults = msg.searchResults.filterNot { it.file.path in removedPaths }
+                        msg.copy(pendingAction = nextPending, searchResults = nextResults)
+                    }
+                    state.copy(messages = cleanedMessages)
+                }
+                addAssistantMessage(
+                    "${result.message}\n" + if (result.undoAvailable) "\n*You can undo this action anytime.*" else ""
+                )
+                loadStorageOverview()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                addAssistantMessage("Action failed: ${e.localizedMessage}")
+            } finally {
+                _uiState.update { it.copy(isProcessing = false) }
+            }
         }
     }
 
     fun onDismissApproval() {
-        _uiState.value = _uiState.value.copy(pendingApproval = null)
+        _uiState.update { it.copy(pendingApproval = null) }
         addAssistantMessage("Action cancelled. No files were modified.")
     }
 
     fun onUndo() {
         viewModelScope.launch {
-            val result = executeActionUseCase.undo()
+            val result = withContext(Dispatchers.IO) { executeActionUseCase.undo() }
             if (result != null) {
                 addAssistantMessage(result.message)
+                loadStorageOverview()
             } else {
                 addAssistantMessage("No recent actions available to undo.")
             }
@@ -410,63 +445,65 @@ class ChatViewModel @Inject constructor(
 
     fun loadStorageOverview() {
         viewModelScope.launch {
-            val stat = try {
-                StatFs(Environment.getDataDirectory().path)
-            } catch (e: Exception) {
-                null
-            }
-            val totalDeviceBytes = stat?.totalBytes ?: (256L * 1024L * 1024L * 1024L)
-            val availableDeviceBytes = stat?.availableBytes ?: (128L * 1024L * 1024L * 1024L)
-            val usedDeviceBytes = (totalDeviceBytes - availableDeviceBytes).coerceAtLeast(0L)
+            val computed = withContext(Dispatchers.IO) {
+                val stat = try {
+                    StatFs(Environment.getDataDirectory().path)
+                } catch (_: Exception) {
+                    null
+                }
+                val totalDeviceBytes = stat?.totalBytes ?: (256L * 1024L * 1024L * 1024L)
+                val availableDeviceBytes = stat?.availableBytes ?: (128L * 1024L * 1024L * 1024L)
+                val usedDeviceBytes = (totalDeviceBytes - availableDeviceBytes).coerceAtLeast(0L)
 
-            // Load indexed file list for category-based size calculations.
-            // Note: getAll() now returns up to 25,000 records — sufficient for all real devices.
-            val files = fileRepository.getAllFiles()
-            val photosBytes = files.filter { it.category == FileCategory.IMAGE_PHOTO || it.category == FileCategory.IMAGE_SCREENSHOT }.sumOf { it.sizeBytes }
-            val videosBytes = files.filter { it.category == FileCategory.VIDEO }.sumOf { it.sizeBytes }
-            val docsBytes = files.filter {
-                it.category == FileCategory.DOCUMENT_PDF ||
+                val files = fileRepository.getAllFiles()
+                val photosBytes = files.filter { it.category == FileCategory.IMAGE_PHOTO || it.category == FileCategory.IMAGE_SCREENSHOT }.sumOf { it.sizeBytes }
+                val videosBytes = files.filter { it.category == FileCategory.VIDEO }.sumOf { it.sizeBytes }
+                val docsBytes = files.filter {
+                    it.category == FileCategory.DOCUMENT_PDF ||
                         it.category == FileCategory.DOCUMENT_WORD ||
                         it.category == FileCategory.DOCUMENT_SLIDES ||
                         it.category == FileCategory.DOCUMENT_TEXT
-            }.sumOf { it.sizeBytes }
+                }.sumOf { it.sizeBytes }
 
-            // Apps/system: we cannot enumerate /data/app or /system, so estimate.
-            // Real user media is reflected from the indexed files above.
-            val appsEstBytes = (usedDeviceBytes * 0.35).toLong()
-            val photosEstBytes = if (photosBytes > 0) photosBytes else (usedDeviceBytes * 0.25).toLong()
-            val videosEstBytes = if (videosBytes > 0) videosBytes else (usedDeviceBytes * 0.20).toLong()
-            val docsEstBytes = if (docsBytes > 0) docsBytes else (usedDeviceBytes * 0.12).toLong()
-            val otherEstBytes = (usedDeviceBytes - (appsEstBytes + photosEstBytes + videosEstBytes + docsEstBytes)).coerceAtLeast(1024L * 1024L * 1024L)
+                val appsEstBytes = (usedDeviceBytes * 0.35).toLong()
+                val photosEstBytes = if (photosBytes > 0) photosBytes else (usedDeviceBytes * 0.25).toLong()
+                val videosEstBytes = if (videosBytes > 0) videosBytes else (usedDeviceBytes * 0.20).toLong()
+                val docsEstBytes = if (docsBytes > 0) docsBytes else (usedDeviceBytes * 0.12).toLong()
+                val otherEstBytes = (usedDeviceBytes - (appsEstBytes + photosEstBytes + videosEstBytes + docsEstBytes)).coerceAtLeast(1024L * 1024L * 1024L)
 
-            val sum = (appsEstBytes + photosEstBytes + videosEstBytes + docsEstBytes + otherEstBytes).toFloat()
-            val segments = listOf(
-                StorageSegment("Apps", appsEstBytes, StorageApp, appsEstBytes / sum),
-                StorageSegment("Photos", photosEstBytes, StoragePhoto, photosEstBytes / sum),
-                StorageSegment("Videos", videosEstBytes, StorageVideo, videosEstBytes / sum),
-                StorageSegment("Documents", docsEstBytes, StorageDoc, docsEstBytes / sum),
-                StorageSegment("Other", otherEstBytes, StorageOther, otherEstBytes / sum)
-            )
+                val sum = (appsEstBytes + photosEstBytes + videosEstBytes + docsEstBytes + otherEstBytes).toFloat()
+                val segments = listOf(
+                    StorageSegment("Apps", appsEstBytes, StorageApp, appsEstBytes / sum),
+                    StorageSegment("Photos", photosEstBytes, StoragePhoto, photosEstBytes / sum),
+                    StorageSegment("Videos", videosEstBytes, StorageVideo, videosEstBytes / sum),
+                    StorageSegment("Documents", docsEstBytes, StorageDoc, docsEstBytes / sum),
+                    StorageSegment("Other", otherEstBytes, StorageOther, otherEstBytes / sum)
+                )
 
-            val insights = mutableListOf<StorageInsight>()
-            if (videosEstBytes > 1024L * 1024L * 1024L) {
-                insights.add(StorageInsight("Videos are using ${formatBytes(videosEstBytes)}", "Videos occupy a major portion of storage."))
+                val insights = mutableListOf<StorageInsight>()
+                if (videosEstBytes > 1024L * 1024L * 1024L) {
+                    insights.add(StorageInsight("Videos are using ${formatBytes(videosEstBytes)}", "Videos occupy a major portion of storage."))
+                }
+                insights.add(StorageInsight("Private on-device indexing", "Zero cloud uploads. Everything stays on this device."))
+
+                Pair(Pair(usedDeviceBytes, totalDeviceBytes), Pair(segments, insights))
             }
-            insights.add(StorageInsight("Private on-device indexing", "Zero cloud uploads. Everything stays on this device."))
 
-            _uiState.value = _uiState.value.copy(
-                usedBytes = usedDeviceBytes,
-                totalBytes = totalDeviceBytes,
-                segments = segments,
-                insights = insights
-            )
+            _uiState.update {
+                it.copy(
+                    usedBytes = computed.first.first,
+                    totalBytes = computed.first.second,
+                    segments = computed.second.first,
+                    insights = computed.second.second
+                )
+            }
         }
     }
 
     fun deleteFileDirectly(file: FileItem) {
         viewModelScope.launch {
             val proposal = actionEngine.proposeTrash(listOf(file), "Move ${file.name} to Trash")
-            val result = actionEngine.executeAction(proposal)
+            val result = withContext(Dispatchers.IO) { actionEngine.executeAction(proposal) }
             addAssistantMessage("${result.message}\n\n*Safely moved to .storagesense/trash/ (recoverable for 30 days).*")
             loadStorageOverview()
         }
@@ -477,7 +514,7 @@ class ChatViewModel @Inject constructor(
             files = listOf(file),
             reason = "Move '${file.name}' (${file.formattedSize}) to trash"
         )
-        _uiState.value = _uiState.value.copy(pendingApproval = proposal)
+        _uiState.update { it.copy(pendingApproval = proposal) }
     }
 
     fun triggerScan() {
@@ -489,19 +526,22 @@ class ChatViewModel @Inject constructor(
             sender = MessageSender.USER,
             text = "Summarize ${file.name}"
         )
-        _uiState.value = _uiState.value.copy(
-            messages = _uiState.value.messages + userMsg,
-            isProcessing = true
-        )
-        viewModelScope.launch {
+        activeQueryJob?.cancel()
+        _uiState.update { it.copy(messages = it.messages + userMsg, isProcessing = true) }
+        val job = viewModelScope.launch {
             try {
                 summarizeDocumentOrTopic(file.name)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 addAssistantMessage("Error summarizing ${file.name}: ${e.localizedMessage}")
             } finally {
-                _uiState.value = _uiState.value.copy(isProcessing = false)
+                if (activeQueryJob === coroutineContext[Job]) {
+                    _uiState.update { it.copy(isProcessing = false) }
+                }
             }
         }
+        activeQueryJob = job
     }
 
     fun recordFileOpened(file: FileItem) {
@@ -512,7 +552,7 @@ class ChatViewModel @Inject constructor(
         val cleanQ = query.trim().lowercase()
         val queryBaseName = cleanQ.substringBeforeLast(".")
 
-        val allIndexedFiles = fileRepository.getAllFiles()
+        val allIndexedFiles = withContext(Dispatchers.IO) { fileRepository.getAllFiles() }
         val directFileMatch = allIndexedFiles.firstOrNull { file ->
             val fLower = file.name.lowercase()
             fLower == cleanQ || fLower.substringBeforeLast(".") == queryBaseName
@@ -548,34 +588,33 @@ class ChatViewModel @Inject constructor(
             searchResults = listOf(targetResult),
             isStreaming = true
         )
-        _uiState.value = _uiState.value.copy(messages = _uiState.value.messages + initialMsg)
+        _uiState.update { it.copy(messages = it.messages + initialMsg) }
 
-        var content = ""
-        try {
-            if (targetFile.id != 0L) {
-                val chunks = chunkDao.getChunksForFile(targetFile.id)
-                if (chunks.isNotEmpty()) {
-                    content = chunks.joinToString("\n\n") { it.text }
-                }
-            }
-            if (content.isBlank()) {
-                val file = File(targetFile.path)
-                if (file.exists() && file.canRead()) {
-                    val ext = extractorFactory.getExtractor(targetFile.extension)
-                    val text = ext?.extractText(file)?.fullText ?: ""
-                    content = if (text.length > 50) {
-                        text
-                    } else if (targetFile.category == FileCategory.DOCUMENT_PDF) {
-                        ocrEngine.recognizePdf(file).fullText
-                    } else {
-                        text
+        val content = withContext(Dispatchers.IO) {
+            var extracted = ""
+            try {
+                if (targetFile.id != 0L) {
+                    val chunks = chunkDao.getChunksForFile(targetFile.id)
+                    if (chunks.isNotEmpty()) {
+                        extracted = chunks.joinToString("\n\n") { it.text }
                     }
                 }
-            }
-        } catch (_: Exception) {}
-
-        if (content.isBlank()) {
-            content = targetResult.matchedSnippet ?: targetFile.name
+                if (extracted.isBlank()) {
+                    val file = File(targetFile.path)
+                    if (file.exists() && file.canRead()) {
+                        val ext = extractorFactory.getExtractor(targetFile.extension)
+                        val text = ext?.extractText(file)?.fullText ?: ""
+                        extracted = if (text.length > 50) {
+                            text
+                        } else if (targetFile.category == FileCategory.DOCUMENT_PDF) {
+                            ocrEngine.recognizePdf(file).fullText
+                        } else {
+                            text
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+            if (extracted.isBlank()) targetResult.matchedSnippet ?: targetFile.name else extracted
         }
 
         var accumulated = ""
@@ -591,14 +630,17 @@ class ChatViewModel @Inject constructor(
             sender = MessageSender.ASSISTANT,
             text = text
         )
-        _uiState.value = _uiState.value.copy(messages = _uiState.value.messages + msg)
+        _uiState.update { it.copy(messages = it.messages + msg) }
     }
 
     private fun updateMessage(id: String, text: String, isStreaming: Boolean, results: List<SearchResult>) {
-        val updated = _uiState.value.messages.map {
-            if (it.id == id) it.copy(text = text, isStreaming = isStreaming, searchResults = results) else it
+        _uiState.update { state ->
+            state.copy(
+                messages = state.messages.map {
+                    if (it.id == id) it.copy(text = text, isStreaming = isStreaming, searchResults = results) else it
+                }
+            )
         }
-        _uiState.value = _uiState.value.copy(messages = updated)
     }
 
     private fun formatBytes(bytes: Long): String {

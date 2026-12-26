@@ -16,28 +16,37 @@ class FileRepositoryImpl @Inject constructor(
 
     override suspend fun insertOrUpdate(file: FileItem): Long {
         val existing = dao.getByPath(file.path)
-        val entity = if (existing != null) {
-            FileMetadataEntity.fromDomain(file.copy(id = existing.id))
-        } else {
-            FileMetadataEntity.fromDomain(file)
-        }
-        return dao.insertOrUpdate(entity)
+        val merged = if (existing != null) mergeExistingMetadata(file, existing) else file
+        val upsertResult = dao.insertOrUpdate(FileMetadataEntity.fromDomain(merged))
+        return if (merged.id != 0L) merged.id else upsertResult
     }
 
     override suspend fun insertAll(files: List<FileItem>): List<Long> {
         if (files.isEmpty()) return emptyList()
-        // Bulk-fetch all existing records for paths in the list (single query instead of N queries)
-        val paths = files.map { it.path }
-        val existingByPath = dao.getByPaths(paths).associateBy { it.path }
-        val entities = files.map { file ->
-            val existing = existingByPath[file.path]
-            if (existing != null) {
-                FileMetadataEntity.fromDomain(file.copy(id = existing.id))
-            } else {
-                FileMetadataEntity.fromDomain(file)
-            }
+        // Chunk IN clause to stay safely below SQLite's 999 bind parameter limit on API 26-29
+        val existingByPath = HashMap<String, FileMetadataEntity>(files.size)
+        for (pathChunk in files.map { it.path }.distinct().chunked(450)) {
+            dao.getByPaths(pathChunk).forEach { existingByPath[it.path] = it }
         }
-        return dao.insertAll(entities)
+        val mergedList = files.map { file ->
+            val existing = existingByPath[file.path]
+            if (existing != null) mergeExistingMetadata(file, existing) else file
+        }
+        val rowIds = dao.insertAll(mergedList.map { FileMetadataEntity.fromDomain(it) })
+        return mergedList.mapIndexed { idx, item ->
+            if (item.id != 0L) item.id else rowIds.getOrElse(idx) { 0L }
+        }
+    }
+
+    private fun mergeExistingMetadata(incoming: FileItem, existing: FileMetadataEntity): FileItem {
+        val existingDomain = existing.toDomain()
+        return incoming.copy(
+            id = existing.id,
+            sha256Hash = incoming.sha256Hash?.takeIf { it.isNotEmpty() } ?: existing.sha256Hash,
+            imageLabels = incoming.imageLabels.ifEmpty { existingDomain.imageLabels },
+            hasFaces = incoming.hasFaces || existing.hasFaces,
+            isImportant = incoming.isImportant || existing.isImportant
+        )
     }
 
     override suspend fun getFileById(id: Long): FileItem? {
@@ -78,6 +87,10 @@ class FileRepositoryImpl @Inject constructor(
 
     override suspend fun updatePath(id: Long, newPath: String) {
         dao.updatePath(id, newPath)
+    }
+
+    override suspend fun setImportant(id: Long, isImportant: Boolean) {
+        dao.setImportant(id, isImportant)
     }
 
     override suspend fun getFilesLargerThan(minBytes: Long, limit: Int): List<FileItem> {

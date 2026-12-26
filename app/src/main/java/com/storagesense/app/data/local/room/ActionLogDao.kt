@@ -34,4 +34,7 @@ interface ActionLogDao {
 
     @Query("DELETE FROM action_logs WHERE trashPath = :trashPath")
     suspend fun deleteByTrashPath(trashPath: String)
+
+    @Query("UPDATE action_logs SET isUndone = 1 WHERE isUndone = 0 AND trashPath IS NOT NULL")
+    suspend fun markAllTrashEmptied()
 }

@@ -130,10 +130,12 @@ fun FileResultCard(
                             .border(1.dp, badgeColor.copy(alpha = 0.3f), RoundedCornerShape(8.dp)),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (isImage && imageFile.exists()) {
+                        if (isImage) {
                             AsyncImage(
                                 model = ImageRequest.Builder(LocalContext.current)
                                     .data(imageFile)
+                                    .size(144)
+                                    .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
                                     .crossfade(true)
                                     .build(),
                                 contentDescription = file.name,

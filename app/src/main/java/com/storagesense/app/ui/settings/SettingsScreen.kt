@@ -7,10 +7,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
@@ -71,6 +73,7 @@ import java.io.File
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
+    embedInSheet: Boolean = false,
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -87,11 +90,44 @@ fun SettingsScreen(
         )
     }
 
+    LaunchedEffect(Unit) {
+        viewModel.refreshStats()
+    }
+
     LaunchedEffect(uiState.actionMessage) {
         uiState.actionMessage?.let {
             snackbarHostState.showSnackbar(it)
             viewModel.clearActionMessage()
         }
+    }
+
+    if (embedInSheet) {
+        androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxWidth()) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 580.dp)
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                item {
+                    Text(
+                        text = "Settings & Diagnostics",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                    )
+                }
+                settingsSections(
+                    uiState = uiState,
+                    viewModel = viewModel,
+                    onShowAddFolderDialog = { showAddFolderDialog = true }
+                )
+            }
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
+        }
+        return
     }
 
     Scaffold(
@@ -117,6 +153,20 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            settingsSections(
+                uiState = uiState,
+                viewModel = viewModel,
+                onShowAddFolderDialog = { showAddFolderDialog = true }
+            )
+        }
+    }
+}
+
+private fun LazyListScope.settingsSections(
+    uiState: SettingsUiState,
+    viewModel: SettingsViewModel,
+    onShowAddFolderDialog: () -> Unit
+) {
             // Zero-Cloud Privacy Guarantee
             item {
                 Card(
@@ -258,7 +308,7 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.height(14.dp))
 
                         OutlinedButton(
-                            onClick = { showAddFolderDialog = true },
+                            onClick = onShowAddFolderDialog,
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(8.dp)
                         ) {
@@ -357,26 +407,54 @@ fun SettingsScreen(
                                 )
                             }
                             Text(
-                                text = if (uiState.isOnDeviceLlmReady) "READY" else "STANDBY",
+                                text = when {
+                                    uiState.useGemmaLlm && uiState.isOnDeviceLlmReady -> "GEMMA ON"
+                                    uiState.useGemmaLlm -> "STANDBY"
+                                    else -> "LITE MODE"
+                                },
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = if (uiState.isOnDeviceLlmReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
+                                color = if (!uiState.useGemmaLlm || uiState.isOnDeviceLlmReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
                             )
                         }
 
                         Spacer(modifier = Modifier.height(8.dp))
 
-                        Text(
-                            text = "Runtime: Google MediaPipe Tasks GenAI (Snapdragon Adreno GPU / CPU)",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text(
+                                    text = "Generative Gemma LLM (~1.8 GB RAM)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                val ramHint = if (uiState.deviceRamGb > 0f && uiState.deviceRamGb < 7.0f) {
+                                    "Recommended OFF on ${String.format("%.1f", uiState.deviceRamGb)} GB RAM devices. Uses MiniLM INT8 instead."
+                                } else {
+                                    "Off = fast Lite Neural MMR (~200 MB RAM). On = Gemma prose summaries (auto-unloads after 60s idle)."
+                                }
+                                Text(
+                                    text = ramHint,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = uiState.useGemmaLlm,
+                                onCheckedChange = { viewModel.toggleGemmaLlm(it) }
+                            )
+                        }
 
-                        Spacer(modifier = Modifier.height(4.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
 
-                        val modelDesc = if (uiState.onDeviceLlmName != null) {
-                            "Active Local Model: ${uiState.onDeviceLlmName}\nLoaded from on-device storage with Snapdragon hardware acceleration."
+                        val modelDesc = if (uiState.useGemmaLlm && uiState.onDeviceLlmName != null) {
+                            "Active Model: ${uiState.onDeviceLlmName} (MediaPipe GPU/CPU, auto-unloads after 60s idle)."
+                        } else if (uiState.onDeviceLlmName != null) {
+                            "Detected weights (${uiState.onDeviceLlmName}) kept unloaded to save ~1.3 GB RAM. Running all-MiniLM-L6-v2 INT8 (22 MB) + SQLite FTS4."
                         } else {
-                            "No Gemma weights detected yet in phone storage.\nActive Fallback: On-Device all-MiniLM-L6-v2 INT8 Neural Embeddings (384-dim) + SQLite FTS4.\n\nTo activate Gemma LLM reasoning:\nCopy 'gemma-2b-it-gpu-int4.bin' or 'gemma-4-e2b-it.litertlm' into '/sdcard/StorageSense/models/' on your phone."
+                            "Active Core: all-MiniLM-L6-v2 INT8 Neural Embeddings (384-dim) + SQLite FTS4 + ML Kit OCR."
                         }
 
                         Text(
@@ -438,8 +516,6 @@ fun SettingsScreen(
             item {
                 Spacer(modifier = Modifier.height(20.dp))
             }
-        }
-    }
 }
 
 @Composable

@@ -35,13 +35,16 @@ class SpaceReclaimer @Inject constructor(
             }
         }
 
-        // 2. Identify duplicate delete candidates
+        // 2. Identify duplicate delete candidates (also enforce importance & recency protection + existence)
         val duplicates = duplicateDetector.findExactDuplicates()
         val duplicateDeleteItems = duplicates.flatMap { it.deleteCandidates }
+            .filter { !it.isImportant && (now - it.lastModifiedEpochMs >= RECENT_PROTECTION_DAYS_MS) && java.io.File(it.path).exists() }
         val duplicatePaths = duplicateDeleteItems.map { it.path }.toSet()
 
         // Remove duplicate items from general candidate list to avoid double counting
-        val remainingCandidates = candidateFiles.filterNot { duplicatePaths.contains(it.path) }
+        val remainingCandidates = candidateFiles.filterNot {
+            duplicatePaths.contains(it.path) || !java.io.File(it.path).exists()
+        }
 
         // Category 1: Old APK and Installer files (highest replaceability)
         val installers = remainingCandidates.filter { it.category == FileCategory.INSTALLER }
@@ -108,25 +111,29 @@ class SpaceReclaimer @Inject constructor(
             )
         }
 
-        // Greedily collect items up to targetBytes, honoring priority order
-        val selectedItems = mutableListOf<FileItem>()
+        // Cap returned items cleanly around targetBytes in priority order
+        val budgetedCategories = mutableListOf<CleanupCategory>()
         var accumulatedBytes = 0L
 
         for (category in categories.sortedByDescending { it.priority }) {
+            if (accumulatedBytes >= targetBytes && targetBytes > 0L) break
+            val picked = mutableListOf<FileItem>()
             for (item in category.items) {
-                if (accumulatedBytes >= targetBytes) break
-                selectedItems.add(item)
+                picked.add(item)
                 accumulatedBytes += item.sizeBytes
+                if (targetBytes > 0L && accumulatedBytes >= targetBytes) break
             }
-            if (accumulatedBytes >= targetBytes) break
+            if (picked.isNotEmpty()) {
+                budgetedCategories.add(category.copy(items = picked))
+            }
         }
 
-        val totalReclaimable = categories.sumOf { it.totalBytes }
+        val totalReclaimable = budgetedCategories.sumOf { it.totalBytes }
 
         return CleanupPlan(
             requestedBytes = targetBytes,
             totalReclaimableBytes = totalReclaimable,
-            categories = categories,
+            categories = budgetedCategories,
             protectedFilesCount = protectedCount
         )
     }

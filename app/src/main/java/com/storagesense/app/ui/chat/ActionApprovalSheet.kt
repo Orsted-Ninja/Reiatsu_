@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -49,6 +50,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -113,14 +115,22 @@ fun ActionApprovalSheet(
     val filteredFiles = remember(proposal.targetFiles, selectedFilter) {
         when (selectedFilter) {
             "Images" -> proposal.targetFiles.filter { isImageFile(it) }
-            "Documents" -> proposal.targetFiles.filter { it.category == FileCategory.DOCUMENT_PDF || it.category == FileCategory.DOCUMENT_WORD || it.category == FileCategory.DOCUMENT_TEXT }
+            "Documents" -> proposal.targetFiles.filter {
+                it.category == FileCategory.DOCUMENT_PDF ||
+                    it.category == FileCategory.DOCUMENT_WORD ||
+                    it.category == FileCategory.DOCUMENT_SLIDES ||
+                    it.category == FileCategory.DOCUMENT_TEXT
+            }
             "Videos" -> proposal.targetFiles.filter { it.category == FileCategory.VIDEO }
             else -> proposal.targetFiles
         }
     }
 
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = VaultSurfaceContainerLow,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     ) {
@@ -144,6 +154,7 @@ fun ActionApprovalSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 8.dp)
             ) {
                 // Header Meta Box
@@ -167,7 +178,7 @@ fun ActionApprovalSheet(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "VAULT NODE REVIEW",
+                                text = "REVIEW STAGED ACTION",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = VaultPrimary
                             )
@@ -175,7 +186,7 @@ fun ActionApprovalSheet(
                     }
 
                     Text(
-                        text = "Encrypted (AES-256)",
+                        text = "100% On-Device",
                         style = MaterialTheme.typography.labelMedium,
                         color = VaultOnSurfaceVariant
                     )
@@ -190,7 +201,7 @@ fun ActionApprovalSheet(
                     color = VaultOnSurface
                 )
                 Text(
-                    text = "${proposal.targetFiles.size} items • ${proposal.formattedTotalSize} • Offline Vault",
+                    text = "${proposal.targetFiles.size} items • ${proposal.formattedTotalSize} • Local Storage",
                     style = MaterialTheme.typography.bodyMedium,
                     color = VaultOnSurfaceVariant
                 )
@@ -259,97 +270,93 @@ fun ActionApprovalSheet(
                 Spacer(modifier = Modifier.height(12.dp))
 
                 // 2-Column Rich Media Grid for Review
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(2),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 280.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(vertical = 4.dp)
-                ) {
-                    items(filteredFiles) { file ->
-                        val isImage = isImageFile(file)
-                        val (badgeColor, badgeIcon) = getFileCategoryBadge(file)
+                if (filteredFiles.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 180.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "No files in this category",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VaultOnSurfaceVariant
+                        )
+                    }
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(2),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(vertical = 4.dp)
+                    ) {
+                        items(filteredFiles, key = { it.path }) { file ->
+                            val isImage = isImageFile(file)
+                            val (badgeColor, badgeIcon) = getFileCategoryBadge(file)
 
-                        Card(
-                            shape = RoundedCornerShape(12.dp),
-                            colors = CardDefaults.cardColors(containerColor = VaultSurfaceContainer.copy(alpha = 0.85f)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(1.15f)
-                                .border(1.dp, VaultOutlineVariant.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                                .clickable {
-                                    if (isImage) previewTargetFile = file
-                                }
-                        ) {
-                            Box(modifier = Modifier.fillMaxSize()) {
-                                if (isImage) {
-                                    val context = LocalContext.current
-                                    val imageModel = remember(file.path) {
-                                        if (file.path.startsWith("content://")) {
-                                            android.net.Uri.parse(file.path)
-                                        } else {
-                                            File(file.path)
+                            Card(
+                                shape = RoundedCornerShape(12.dp),
+                                colors = CardDefaults.cardColors(containerColor = VaultSurfaceContainer.copy(alpha = 0.85f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(1.15f)
+                                    .border(1.dp, VaultOutlineVariant.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        if (isImage) previewTargetFile = file
+                                    }
+                            ) {
+                                Box(modifier = Modifier.fillMaxSize()) {
+                                    if (isImage) {
+                                        val context = LocalContext.current
+                                        val imageModel = remember(file.path) {
+                                            if (file.path.startsWith("content://")) {
+                                                android.net.Uri.parse(file.path)
+                                            } else {
+                                                File(file.path)
+                                            }
+                                        }
+                                        AsyncImage(
+                                            model = ImageRequest.Builder(context)
+                                                .data(imageModel)
+                                                .size(360)
+                                                .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
+                                                .crossfade(true)
+                                                .build(),
+                                            contentDescription = file.name,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(badgeColor.copy(alpha = 0.1f)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = badgeIcon,
+                                                contentDescription = null,
+                                                tint = badgeColor,
+                                                modifier = Modifier.size(36.dp)
+                                            )
                                         }
                                     }
-                                    AsyncImage(
-                                        model = ImageRequest.Builder(context)
-                                            .data(imageModel)
-                                            .crossfade(true)
-                                            .build(),
-                                        contentDescription = file.name,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                } else {
+
+                                    // Dark Scrim Overlay
                                     Box(
                                         modifier = Modifier
                                             .fillMaxSize()
-                                            .background(badgeColor.copy(alpha = 0.1f)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = badgeIcon,
-                                            contentDescription = null,
-                                            tint = badgeColor,
-                                            modifier = Modifier.size(36.dp)
-                                        )
-                                    }
-                                }
-
-                                // Dark Scrim Overlay
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(
-                                            Brush.verticalGradient(
-                                                colors = listOf(
-                                                    Color.Black.copy(alpha = 0.5f),
-                                                    Color.Transparent,
-                                                    Color.Black.copy(alpha = 0.85f)
+                                            .background(
+                                                Brush.verticalGradient(
+                                                    colors = listOf(
+                                                        Color.Black.copy(alpha = 0.5f),
+                                                        Color.Transparent,
+                                                        Color.Black.copy(alpha = 0.85f)
+                                                    )
                                                 )
                                             )
-                                        )
-                                )
-
-                                // Top Right Select Checkmark Indicator
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(6.dp)
-                                        .size(20.dp)
-                                        .clip(CircleShape)
-                                        .background(VaultPrimary),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Check,
-                                        contentDescription = null,
-                                        tint = VaultOnPrimary,
-                                        modifier = Modifier.size(14.dp)
                                     )
-                                }
 
                                 // Top Left Size Pill
                                 Box(
@@ -390,6 +397,7 @@ fun ActionApprovalSheet(
                             }
                         }
                     }
+                }
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))

@@ -30,8 +30,10 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -42,10 +44,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.FolderZip
@@ -126,7 +129,8 @@ import java.io.FileReader
 @Composable
 fun UniversalFileViewer(
     file: FileItem,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onDelete: ((FileItem) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val recentFilesHelper = remember(context) { com.storagesense.app.ui.util.RecentFilesHelper(context) }
@@ -152,13 +156,15 @@ fun UniversalFileViewer(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(VaultBackground)
+                    .navigationBarsPadding()
             ) {
                 // Header Bar
                 ViewerTopBar(
                     file = file,
                     onBack = onDismiss,
                     onShare = { shareFile(context, file) },
-                    onOpenExternally = { FileActionHelper.openFile(context, file) }
+                    onOpenExternally = { FileActionHelper.openFile(context, file) },
+                    onDelete = onDelete?.let { del -> { del(file) } }
                 )
 
                 // Content Viewport
@@ -226,12 +232,14 @@ private fun ViewerTopBar(
     file: FileItem,
     onBack: () -> Unit,
     onShare: () -> Unit,
-    onOpenExternally: () -> Unit
+    onOpenExternally: () -> Unit,
+    onDelete: (() -> Unit)? = null
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(VaultSurfaceContainerLow)
+            .statusBarsPadding()
             .padding(horizontal = 8.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -293,9 +301,20 @@ private fun ViewerTopBar(
             )
         }
 
+        if (onDelete != null) {
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Default.Delete,
+                    contentDescription = "Move to Trash",
+                    tint = com.storagesense.app.ui.theme.DangerRed,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+
         IconButton(onClick = onOpenExternally) {
             Icon(
-                imageVector = Icons.Default.OpenInNew,
+                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                 contentDescription = "Open Externally",
                 tint = VaultPrimary,
                 modifier = Modifier.size(20.dp)
@@ -323,34 +342,45 @@ private fun PdfViewerContent(file: FileItem) {
     }
 
     var rendererHolder by remember { mutableStateOf<PdfRenderer?>(null) }
+    var pfdHolder by remember { mutableStateOf<ParcelFileDescriptor?>(null) }
+
+    LaunchedEffect(realFile.absolutePath) {
+        pageCount = 0
+        loadError = null
+        val opened = withContext(Dispatchers.IO) {
+            try {
+                if (!realFile.exists()) return@withContext Result.failure<Triple<ParcelFileDescriptor, PdfRenderer, Int>>(Exception("PDF file not found on disk"))
+                val pfd = ParcelFileDescriptor.open(realFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                val renderer = PdfRenderer(pfd)
+                Result.success(Triple(pfd, renderer, renderer.pageCount))
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+        opened.onSuccess { (pfd, renderer, count) ->
+            pfdHolder = pfd
+            rendererHolder = renderer
+            pageCount = count
+        }.onFailure { e ->
+            loadError = e.message ?: "Failed to open PDF"
+        }
+    }
 
     DisposableEffect(realFile.absolutePath) {
-        var pfd: ParcelFileDescriptor? = null
-        var renderer: PdfRenderer? = null
-
-        try {
-            if (realFile.exists()) {
-                pfd = ParcelFileDescriptor.open(realFile, ParcelFileDescriptor.MODE_READ_ONLY)
-                renderer = PdfRenderer(pfd)
-                pageCount = renderer.pageCount
-                rendererHolder = renderer
-            } else {
-                loadError = "PDF file not found on disk"
-            }
-        } catch (e: Exception) {
-            loadError = "Failed to open PDF: ${e.localizedMessage}"
-        }
-
         onDispose {
+            val r = rendererHolder
+            val p = pfdHolder
             rendererHolder = null
-            try {
-                synchronized(renderer ?: Any()) {
-                    renderer?.close()
+            pfdHolder = null
+            renderedPages.clear()
+            if (r != null || p != null) {
+                kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        if (r != null) synchronized(r) { r.close() }
+                        p?.close()
+                    } catch (_: Exception) {}
                 }
-                pfd?.close()
-                renderedPages.values.forEach { if (!it.isRecycled) it.recycle() }
-                renderedPages.clear()
-            } catch (_: Exception) {}
+            }
         }
     }
 
@@ -362,31 +392,37 @@ private fun PdfViewerContent(file: FileItem) {
         val windowStart = (center - 2).coerceAtLeast(0)
         val windowEnd = (center + 4).coerceAtMost(pageCount - 1)
 
-        withContext(Dispatchers.IO) {
-            // Evict pages far from the visible window to prevent OOM on large PDFs
-            val staleKeys = renderedPages.keys.filter { it < center - 6 || it > center + 8 }
-            for (k in staleKeys) {
-                renderedPages.remove(k)?.let { if (!it.isRecycled) it.recycle() }
-            }
+        // Evict stale keys on Main snapshot without recycling while ImageBitmap may still draw
+        val staleKeys = renderedPages.keys.filter { it < center - 5 || it > center + 7 }
+        for (k in staleKeys) {
+            renderedPages.remove(k)
+        }
 
-            for (i in windowStart..windowEnd) {
-                if (!coroutineContext.isActive) break
-                if (renderedPages.containsKey(i)) continue
+        for (i in windowStart..windowEnd) {
+            if (!coroutineContext.isActive || rendererHolder !== activeRenderer) break
+            if (renderedPages.containsKey(i)) continue
+            val bitmap = withContext(Dispatchers.IO) {
                 try {
+                    if (rendererHolder !== activeRenderer) return@withContext null
                     synchronized(activeRenderer) {
+                        if (rendererHolder !== activeRenderer) return@synchronized null
                         val page = activeRenderer.openPage(i)
                         val maxDim = 1440f
                         val scaleFactor = minOf(2f, maxDim / maxOf(page.width, page.height).coerceAtLeast(1))
                         val w = (page.width * scaleFactor).toInt().coerceAtLeast(1)
                         val h = (page.height * scaleFactor).toInt().coerceAtLeast(1)
-                        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(android.graphics.Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                         page.close()
-                        renderedPages[i] = bitmap
+                        bmp
                     }
                 } catch (_: Exception) {
-                    // Individual page render failure — skip it
+                    null
                 }
+            }
+            if (bitmap != null && rendererHolder === activeRenderer) {
+                renderedPages[i] = bitmap
             }
         }
     }
@@ -415,16 +451,22 @@ private fun PdfViewerContent(file: FileItem) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .pointerInput(Unit) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    scale = (scale * zoom).coerceIn(1f, 4f)
-                    if (scale > 1f) {
-                        offset += pan
-                    } else {
-                        offset = Offset.Zero
+            .then(
+                if (scale > 1.01f) {
+                    Modifier.pointerInput(Unit) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            scale = (scale * zoom).coerceIn(1f, 4f)
+                            if (scale > 1.01f) {
+                                offset += pan
+                            } else {
+                                offset = Offset.Zero
+                            }
+                        }
                     }
+                } else {
+                    Modifier
                 }
-            }
+            )
             .pointerInput(Unit) {
                 detectTapGestures(
                     onDoubleTap = {
@@ -502,6 +544,12 @@ private fun PdfViewerContent(file: FileItem) {
 private fun VideoPlayerContent(file: FileItem) {
     val context = LocalContext.current
     val realFile = remember(file.path) { File(file.path) }
+    val exists = remember(file.path) { realFile.exists() }
+    if (!exists) {
+        Text("Video file not found", color = VaultOnSurfaceVariant)
+        return
+    }
+
     var exoPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
 
     DisposableEffect(realFile.absolutePath) {
@@ -517,11 +565,6 @@ private fun VideoPlayerContent(file: FileItem) {
             player.release()
             exoPlayer = null
         }
-    }
-
-    if (!realFile.exists()) {
-        Text("Video file not found", color = VaultOnSurfaceVariant)
-        return
     }
 
     AndroidView(
@@ -550,6 +593,12 @@ private fun VideoPlayerContent(file: FileItem) {
 private fun AudioPlayerContent(file: FileItem) {
     val context = LocalContext.current
     val realFile = remember(file.path) { File(file.path) }
+    val exists = remember(file.path) { realFile.exists() }
+    if (!exists) {
+        Text("Audio file not found", color = VaultOnSurfaceVariant)
+        return
+    }
+
     var exoPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
 
     DisposableEffect(realFile.absolutePath) {
@@ -617,6 +666,9 @@ private fun AudioPlayerContent(file: FileItem) {
                     controllerShowTimeoutMs = 0
                     controllerHideOnTouch = false
                 }
+            },
+            update = { view ->
+                view.player = exoPlayer
             },
             modifier = Modifier
                 .fillMaxWidth()
@@ -1066,7 +1118,7 @@ private fun GenericFallbackContent(
             ),
             shape = RoundedCornerShape(12.dp)
         ) {
-            Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(modifier = Modifier.width(6.dp))
             Text("Open with External App")
         }

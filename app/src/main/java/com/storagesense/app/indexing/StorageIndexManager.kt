@@ -1,21 +1,33 @@
 package com.storagesense.app.indexing
 
 import android.content.Context
+import com.storagesense.app.ai.face.FaceClusterHelper
 import com.storagesense.app.ai.face.FaceClusterer
 import com.storagesense.app.ai.vision.ImageAnalyzer
+import com.storagesense.app.ai.vision.ImageCategoryClassifier
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.atomic.AtomicInteger
 import com.storagesense.app.data.local.room.DocumentChunkDao
 import com.storagesense.app.data.local.room.FaceClusterDao
 import com.storagesense.app.data.local.room.SearchDao
 import com.storagesense.app.domain.model.FileCategory
 import com.storagesense.app.domain.model.FileItem
 import com.storagesense.app.domain.repository.FileRepository
+import com.storagesense.app.domain.repository.SearchRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 import java.nio.ByteBuffer
@@ -47,6 +59,7 @@ class StorageIndexManager @Inject constructor(
     private val fileScanner: FileScanner,
     private val indexingPipeline: IndexingPipeline,
     private val fileRepository: FileRepository,
+    private val searchRepository: SearchRepository,
     private val searchDao: SearchDao,
     private val chunkDao: DocumentChunkDao,
     private val imageAnalyzer: ImageAnalyzer,
@@ -59,12 +72,19 @@ class StorageIndexManager @Inject constructor(
     val progress: StateFlow<IndexProgress> = _progress.asStateFlow()
 
     @Volatile
-    private var isScanRunning = false
+    private var scanJob: Job? = null
+    private val scanLock = Any()
 
     fun startFastDocumentChunking() {
-        if (isScanRunning) return
-        isScanRunning = true
-        scope.launch {
+        synchronized(scanLock) {
+            if (scanJob?.isActive == true) return
+            scanJob = scope.launch {
+                runFastDocumentChunking()
+            }
+        }
+    }
+
+    private suspend fun runFastDocumentChunking() {
             try {
                 val allDocsInDb = (fileRepository.getFilesByCategory("DOCUMENT_PDF") +
                                   fileRepository.getFilesByCategory("DOCUMENT_WORD") +
@@ -85,11 +105,13 @@ class StorageIndexManager @Inject constructor(
 
                     for ((idx, doc) in docsToProcess.withIndex()) {
                         if (idx % 5 == 0 || idx == docsToProcess.size - 1) {
-                            _progress.value = _progress.value.copy(
-                                indexedCount = idx + 1,
-                                currentFileName = doc.name,
-                                message = "Chunking (${idx + 1}/${docsToProcess.size}): ${doc.name}"
-                            )
+                            _progress.update {
+                                it.copy(
+                                    indexedCount = idx + 1,
+                                    currentFileName = doc.name,
+                                    message = "Chunking (${idx + 1}/${docsToProcess.size}): ${doc.name}"
+                                )
+                            }
                         }
                         indexingPipeline.indexDocumentFast(doc)
                         yield()
@@ -103,23 +125,30 @@ class StorageIndexManager @Inject constructor(
                         message = "Indexed ${docsToProcess.size} documents successfully!"
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _progress.value = IndexProgress(
                     isRunning = false,
                     phase = ScanPhase.ERROR,
                     message = "Document indexing error: ${e.localizedMessage}"
                 )
-            } finally {
-                isScanRunning = false
+            }
+    }
+
+    fun startScan(force: Boolean = false) {
+        synchronized(scanLock) {
+            if (scanJob?.isActive == true) {
+                if (!force) return
+                scanJob?.cancel()
+            }
+            scanJob = scope.launch {
+                runScanInternal()
             }
         }
     }
 
-    fun startScan(force: Boolean = false) {
-        if (isScanRunning && !force) return
-        isScanRunning = true
-
-        scope.launch {
+    private suspend fun runScanInternal() {
             try {
                 // Cleanup any stale/orphan FTS virtual table records before starting scan
                 searchDao.cleanupOrphanFts()
@@ -141,6 +170,16 @@ class StorageIndexManager @Inject constructor(
                             message = "Found ${scannedItems.size} files..."
                         )
                     }
+                }
+
+                val scannedPaths = scannedItems.mapTo(HashSet(scannedItems.size)) { it.path }
+                val staleEntries = fileRepository.getAllFiles().filter {
+                    it.path !in scannedPaths && !java.io.File(it.path).exists()
+                }
+                for (stale in staleEntries) {
+                    searchRepository.removeIndicesForFile(stale.id)
+                    faceClusterDao.deleteByPath(stale.path)
+                    fileRepository.deleteFileRecord(stale.id)
                 }
 
                 // Batch insert into database and retain real database IDs
@@ -220,9 +259,13 @@ class StorageIndexManager @Inject constructor(
                     }
                 }
 
-                // Phase 3: Media & Image Processing (Prioritized without thermal throttling)
+                // Phase 3: Parallel Media & Image Processing (4 concurrent workers for 3-4x speedup)
                 if (mediaToAnalyze.isNotEmpty()) {
-                    val prioritizedMedia = mediaToAnalyze.take(200)
+                    FaceClusterHelper.ensureV2ResetIfNeeded(context, faceClusterDao)
+                    val prioritizedMedia = mediaToAnalyze
+                        .filter { ImageCategoryClassifier.isWorthAnalyzing(it) && !ImageCategoryClassifier.hasBeenScanned(it) }
+                        .sortedByDescending { it.lastModifiedEpochMs }
+                        .take(800)
                     _progress.value = _progress.value.copy(
                         phase = ScanPhase.INDEXING_DOCUMENTS,
                         totalToIndex = prioritizedMedia.size,
@@ -230,55 +273,65 @@ class StorageIndexManager @Inject constructor(
                         message = "Analyzing images..."
                     )
 
-                    var faceDetectionCounter = 0
-                    for ((idx, doc) in prioritizedMedia.withIndex()) {
-                        if (idx % 5 == 0 || idx == prioritizedMedia.size - 1) {
-                            _progress.value = _progress.value.copy(
-                                indexedCount = idx + 1,
-                                currentFileName = doc.name,
-                                message = "Analyzing image (${idx + 1}/${prioritizedMedia.size}): ${doc.name}"
-                            )
-                        }
-                        var finalDoc = doc
-                        try {
-                            val visionResult = imageAnalyzer.analyzeImage(doc.path)
-                            if (visionResult.labels.isNotEmpty() || visionResult.hasFaces) {
-                                finalDoc = doc.copy(
-                                    imageLabels = visionResult.labels,
-                                    hasFaces = visionResult.hasFaces
-                                )
-                                fileRepository.insertOrUpdate(finalDoc)
+                    val semaphore = Semaphore(4)
+                    val processedCount = AtomicInteger(0)
+                    val total = prioritizedMedia.size
+                    coroutineScope {
+                        prioritizedMedia.map { doc ->
+                            async {
+                                semaphore.withPermit {
+                                    try {
+                                        val visionResult = imageAnalyzer.analyzeImage(doc.path)
+                                        if (visionResult.labels.isNotEmpty() || visionResult.hasFaces) {
+                                            val finalDoc = doc.copy(
+                                                imageLabels = visionResult.labels,
+                                                hasFaces = visionResult.hasFaces
+                                            )
+                                            fileRepository.insertOrUpdate(finalDoc)
 
-                                if (visionResult.labels.isNotEmpty()) {
-                                    searchDao.indexImageOcr(finalDoc.id, finalDoc.name, visionResult.labels.joinToString(" "))
+                                            val visibleLabels = visionResult.labels.filterNot { it.startsWith("_") }
+                                            val ftsPayload = listOf(visionResult.ocrText, visibleLabels.joinToString(" "))
+                                                .filter { it.isNotBlank() }
+                                                .joinToString(" ")
+                                            if (ftsPayload.isNotBlank()) {
+                                                searchDao.indexImageOcr(finalDoc.id, finalDoc.name, ftsPayload)
+                                            }
+                                            if (visionResult.ocrText.isNotBlank()) {
+                                                searchRepository.indexImage(finalDoc.id, visionResult.ocrText, null)
+                                            }
+                                        }
+
+                                        if (visionResult.hasFaces && !faceClusterDao.hasFaceForPath(doc.path)) {
+                                            val faces = faceDetectionEngine.detectFacesInFile(java.io.File(doc.path))
+                                            for (face in faces) {
+                                                val embedding = face.embedding
+                                                val buffer = ByteBuffer.allocate(embedding.size * 4)
+                                                buffer.asFloatBuffer().put(embedding)
+                                                faceClusterDao.insertFace(
+                                                    com.storagesense.app.ai.face.FaceClusterEntity(
+                                                        imagePath = doc.path,
+                                                        faceEmbedding = buffer.array(),
+                                                        personClusterId = -1,
+                                                        thumbnailPath = face.thumbnailPath
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    } catch (_: Exception) {}
+
+                                    val done = processedCount.incrementAndGet()
+                                    if (done % 10 == 0 || done == total) {
+                                        _progress.update {
+                                            it.copy(
+                                                indexedCount = done,
+                                                currentFileName = doc.name,
+                                                message = "Analyzing images ($done/$total)..."
+                                            )
+                                        }
+                                    }
                                 }
                             }
-
-                            if (visionResult.hasFaces && !faceClusterDao.hasFaceForPath(doc.path)) {
-                                try {
-                                    val faces = faceDetectionEngine.detectFacesInFile(java.io.File(doc.path))
-                                    for (face in faces) {
-                                        val embedding = face.embedding
-                                        val buffer = ByteBuffer.allocate(embedding.size * 4)
-                                        buffer.asFloatBuffer().put(embedding)
-                                        faceClusterDao.insertFace(
-                                            com.storagesense.app.ai.face.FaceClusterEntity(
-                                                imagePath = doc.path,
-                                                faceEmbedding = buffer.array(),
-                                                personClusterId = -1,
-                                                thumbnailPath = face.thumbnailPath
-                                            )
-                                        )
-                                    }
-                                } catch (_: Exception) {}
-                            }
-                        } catch (_: Exception) {}
-
-                        faceDetectionCounter++
-                        if (faceDetectionCounter % 25 == 0) {
-                            clusterAllFaces()
-                        }
-                        yield()
+                        }.awaitAll()
                     }
                 }
 
@@ -295,37 +348,20 @@ class StorageIndexManager @Inject constructor(
                     totalToIndex = filesToProcess.size,
                     message = "Indexing complete! ${scannedItems.size} files ready."
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _progress.value = IndexProgress(
                     isRunning = false,
                     phase = ScanPhase.ERROR,
                     message = "Scan stopped: ${e.localizedMessage}"
                 )
-            } finally {
-                isScanRunning = false
             }
-        }
     }
 
     private suspend fun clusterAllFaces() {
         try {
-            val allFaces = faceClusterDao.getAllFaces()
-            if (allFaces.isEmpty()) return
-
-            val floatEmbeddings = allFaces.map { entity ->
-                val buffer = ByteBuffer.wrap(entity.faceEmbedding).order(ByteOrder.BIG_ENDIAN).asFloatBuffer()
-                val array = FloatArray(buffer.capacity())
-                buffer.get(array)
-                Pair(entity.id, array)
-            }
-            val clusters = faceClusterer.clusterFaces(floatEmbeddings)
-            for ((clusterId, faceIds) in clusters) {
-                for (id in faceIds) {
-                    faceClusterDao.updateClusterId(id, clusterId)
-                }
-            }
-        } catch (e: Exception) {
-            // Safe logging / graceful fallback
-        }
+            FaceClusterHelper.clusterAndPersist(faceClusterDao, faceClusterer)
+        } catch (_: Exception) {}
     }
 }

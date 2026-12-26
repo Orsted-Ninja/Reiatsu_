@@ -1,24 +1,140 @@
 package com.storagesense.app.ai.llm
 
+import com.storagesense.app.ai.embedding.TextEmbeddingModel
 import com.storagesense.app.ai.ocr.OcrEngine
 import com.storagesense.app.data.extractor.ExtractorFactory
 import com.storagesense.app.data.local.room.DocumentChunkDao
 import com.storagesense.app.domain.model.FileCategory
 import com.storagesense.app.domain.model.FileItem
 import com.storagesense.app.domain.model.SearchResult
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.sqrt
+
+/**
+ * Pure-Kotlin extractive summarizer using Maximal Marginal Relevance (MMR) over sentence
+ * embeddings (all-MiniLM-L6-v2 INT8 in production, or test vectors on JVM).
+ */
+object ExtractiveSummarizer {
+    fun splitCleanSentences(content: String): List<String> {
+        return content.split(Regex("(?<=[.!?\\n])\\s+"))
+            .map { it.replace(Regex("\\s+"), " ").trim() }
+            .filter { line ->
+                line.length in 28..360 &&
+                    !line.startsWith("http", ignoreCase = true) &&
+                    !line.startsWith("doi:", ignoreCase = true) &&
+                    !line.contains("All rights reserved", ignoreCase = true) &&
+                    !line.matches(Regex("^Page\\s+\\d+.*$", RegexOption.IGNORE_CASE))
+            }
+            .distinct()
+    }
+
+    /**
+     * Evenly samples up to [maxCount] sentences across top, middle, and bottom so long docs
+     * stay represented while keeping inference well under ~250ms.
+     */
+    fun sampleRepresentativeSentences(sentences: List<String>, maxCount: Int = 28): List<String> {
+        if (sentences.size <= maxCount) return sentences
+        val result = mutableListOf<String>()
+        val step = (sentences.size - 1).toDouble() / (maxCount - 1).toDouble()
+        for (i in 0 until maxCount) {
+            val idx = kotlin.math.round(i * step).toInt().coerceIn(0, sentences.lastIndex)
+            val s = sentences[idx]
+            if (result.lastOrNull() != s) result.add(s)
+        }
+        return result.distinct()
+    }
+
+    fun selectKeySentencesMmr(
+        sentences: List<String>,
+        embeddings: List<FloatArray>,
+        maxSentences: Int = 5,
+        lambda: Float = 0.55f
+    ): List<Int> {
+        if (sentences.isEmpty() || embeddings.size != sentences.size) return emptyList()
+        val dim = embeddings.firstOrNull()?.size ?: return emptyList()
+        if (dim == 0) return emptyList()
+
+        val centroid = FloatArray(dim)
+        val normalized = embeddings.map { vec ->
+            var vn = 0f
+            for (v in vec) vn += v * v
+            val denom = sqrt(vn)
+            if (denom > 1e-6f) FloatArray(vec.size) { vec[it] / denom } else vec
+        }
+        for (vec in normalized) {
+            if (vec.size == dim) {
+                for (i in 0 until dim) centroid[i] += vec[i]
+            }
+        }
+        var norm = 0f
+        for (v in centroid) norm += v * v
+        norm = sqrt(norm)
+        if (norm > 1e-6f) {
+            for (i in 0 until dim) centroid[i] /= norm
+        }
+
+        val centroidSims = embeddings.map { cosine(it, centroid) }
+        val selected = mutableListOf<Int>()
+        val remaining = sentences.indices.toMutableList()
+
+        while (selected.size < maxSentences && remaining.isNotEmpty()) {
+            var bestIdx = -1
+            var bestScore = Float.NEGATIVE_INFINITY
+            for (idx in remaining) {
+                val relevance = centroidSims[idx] + if (idx < 3 && selected.isEmpty()) 0.08f else 0f
+                val redundancy = if (selected.isEmpty()) {
+                    0f
+                } else {
+                    selected.maxOf { sel -> cosine(embeddings[idx], embeddings[sel]) }
+                }
+                val mmr = lambda * relevance - (1f - lambda) * redundancy
+                if (mmr > bestScore) {
+                    bestScore = mmr
+                    bestIdx = idx
+                }
+            }
+            if (bestIdx == -1) break
+            selected.add(bestIdx)
+            remaining.remove(bestIdx)
+        }
+        return selected
+    }
+
+    fun cosine(a: FloatArray, b: FloatArray): Float {
+        if (a.size != b.size || a.isEmpty()) return 0f
+        var dot = 0f
+        var na = 0f
+        var nb = 0f
+        for (i in a.indices) {
+            dot += a[i] * b[i]
+            na += a[i] * a[i]
+            nb += b[i] * b[i]
+        }
+        val denom = sqrt(na) * sqrt(nb)
+        return if (denom > 1e-6f) dot / denom else 0f
+    }
+}
 
 @Singleton
 class RagEngine @Inject constructor(
     private val onDeviceLlmEngine: OnDeviceLlmEngine,
+    private val textEmbeddingModel: TextEmbeddingModel,
     private val chunkDao: DocumentChunkDao,
     private val extractorFactory: ExtractorFactory,
     private val ocrEngine: OcrEngine
 ) {
+    private fun shouldUseGenerativeLlm(): Boolean {
+        return onDeviceLlmEngine.isGemmaEnabledByUser() && onDeviceLlmEngine.isModelAvailable()
+    }
+
+    private val stopWords = setOf("the", "for", "and", "with", "from", "that", "this", "what", "find", "show", "notes", "about")
 
     /**
      * Extracts text content on-demand from chunk database, native document extractors,
@@ -30,9 +146,10 @@ class RagEngine @Inject constructor(
             try {
                 val chunks = chunkDao.getChunksForFile(file.id)
                 if (chunks.isNotEmpty()) {
-                    val matchingChunks = chunks.filter { c ->
-                        query.split(" ").any { q -> q.length > 2 && c.text.contains(q, ignoreCase = true) }
-                    }
+                    val tokens = query.lowercase().split(Regex("\\s+")).filter { it.length > 2 && it !in stopWords }
+                    val matchingChunks = if (tokens.isNotEmpty()) {
+                        chunks.filter { c -> tokens.any { q -> c.text.contains(q, ignoreCase = true) } }.take(6)
+                    } else emptyList()
                     content = if (matchingChunks.isNotEmpty()) {
                         matchingChunks.joinToString("\n\n") { it.text }
                     } else {
@@ -83,28 +200,36 @@ class RagEngine @Inject constructor(
 
         // 0. Identity Card & Sensitive Number Fast-Path (Aadhaar / PAN)
         val isAadharQuery = query.contains("aadhar", ignoreCase = true) || query.contains("aadhaar", ignoreCase = true)
-        val isPanQuery = query.contains("pan", ignoreCase = true)
+        val isPanQuery = Regex("\\bpan\\b", RegexOption.IGNORE_CASE).containsMatchIn(query)
 
         if (isAadharQuery || isPanQuery) {
-            val aadharRegex = Regex("\\b\\d{4}[\\s-]\\d{4}[\\s-]\\d{4}\\b|\\b\\d{12}\\b")
+            val spacedAadharRegex = Regex("\\b\\d{4}[\\s-]\\d{4}[\\s-]\\d{4}\\b")
+            val bareAadharRegex = Regex("\\b\\d{12}\\b")
+            val aadharContextRegex = Regex("\\b(aadhaar|aadhar|uidai|unique\\s+identification|government\\s+of\\s+india)\\b", RegexOption.IGNORE_CASE)
             val panRegex = Regex("\\b[A-Z]{5}[0-9]{4}[A-Z]\\b")
 
-            // Prioritize actual identity files over generic project reports
-            val prioritizedCandidates = topResults.sortedByDescending { res ->
+            val prioritizedCandidates = results.take(5).sortedByDescending { res ->
                 val n = res.file.name.lowercase()
                 var weight = 0
                 if (isAadharQuery && (n.contains("aadhar") || n.contains("aadhaar"))) weight += 100
-                if (isPanQuery && n.contains("pan")) weight += 100
+                if (isPanQuery && Regex("\\bpan\\b").containsMatchIn(n)) weight += 100
                 if (n.contains("report") || n.contains("project") || n.contains("ticket") || n.contains("seminar")) weight -= 80
                 weight
             }
 
             for (candidate in prioritizedCandidates) {
+                val n = candidate.file.name.lowercase()
+                val isNamedIdentityFile = (isAadharQuery && (n.contains("aadhar") || n.contains("aadhaar"))) ||
+                    (isPanQuery && Regex("\\bpan\\b").containsMatchIn(n))
                 val candidateContent = extractContentForFile(candidate.file, query)
+                if (candidateContent.isBlank()) continue
 
                 if (isAadharQuery) {
-                    val aadharMatch = aadharRegex.find(candidateContent)
-                    if (aadharMatch != null) {
+                    val spacedMatch = spacedAadharRegex.find(candidateContent)
+                    val aadharMatch = spacedMatch ?: if (isNamedIdentityFile || aadharContextRegex.containsMatchIn(candidateContent)) {
+                        bareAadharRegex.find(candidateContent)
+                    } else null
+                    if (aadharMatch != null && (isNamedIdentityFile || (!n.contains("report") && !n.contains("ticket")))) {
                         val formattedNum = if (aadharMatch.value.length == 12 && !aadharMatch.value.contains(" ")) {
                             "${aadharMatch.value.substring(0, 4)} ${aadharMatch.value.substring(4, 8)} ${aadharMatch.value.substring(8, 12)}"
                         } else {
@@ -117,17 +242,16 @@ class RagEngine @Inject constructor(
 
                 if (isPanQuery) {
                     val panMatch = panRegex.find(candidateContent)
-                    if (panMatch != null) {
+                    if (panMatch != null && (isNamedIdentityFile || (!n.contains("report") && !n.contains("ticket")))) {
                         emit("Found your PAN card details in **${candidate.file.name}**:\n\n🪪 **PAN Number**: `${panMatch.value}`\n📂 **File Path**: `${candidate.file.path}`\n\n*(Extracted 100% locally on-device)*\n\n")
                         return@flow
                     }
                 }
             }
 
-            // If an Aadhaar file is present but no 12-digit number could be parsed (e.g. password protected or scanned):
             val idFile = prioritizedCandidates.firstOrNull {
                 val n = it.file.name.lowercase()
-                (isAadharQuery && (n.contains("aadhar") || n.contains("aadhaar"))) || (isPanQuery && n.contains("pan"))
+                (isAadharQuery && (n.contains("aadhar") || n.contains("aadhaar"))) || (isPanQuery && Regex("\\bpan\\b").containsMatchIn(n))
             }
             if (idFile != null) {
                 emit("Found your identity document **${idFile.file.name}**:\n\n📂 **File Path**: `${idFile.file.path}`\n\n*(Note: If this PDF is password-protected by UIDAI, open it directly using the card below to enter your password)*\n\n")
@@ -145,7 +269,7 @@ class RagEngine @Inject constructor(
         if (isExplicitSummaryRequest && primaryContent.isNotBlank()) {
             val digest = buildRepresentativeDigest(primaryContent)
 
-            if (onDeviceLlmEngine.isModelAvailable()) {
+            if (shouldUseGenerativeLlm()) {
                 val modelName = onDeviceLlmEngine.getDetectedModelName() ?: "LLM"
                 val userContent = """
                     You are Reiatsu, an intelligent on-device document assistant running locally on Android.
@@ -169,6 +293,8 @@ class RagEngine @Inject constructor(
                         emittedAny = true
                         emit(token)
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {}
 
                 if (emittedAny) {
@@ -190,39 +316,24 @@ class RagEngine @Inject constructor(
 
         for ((idx, res) in topResults.withIndex()) {
             val fileName = res.file.name
-            val snippet = if (idx == 0 && primaryContent.isNotBlank()) {
+            val rawSnippet = if (idx == 0 && primaryContent.isNotBlank()) {
                 primaryContent.take(160)
             } else {
                 res.matchedSnippet ?: "Relevant content match"
             }
+            val cleanSnippet = rawSnippet.replace("<b>", "").replace("</b>", "").replace(Regex("\\s+"), " ").trim()
             val scorePct = res.similarityPercent
-            val bullet = "${idx + 1}. **$fileName** ($scorePct% match)\n   > *\"${snippet.take(160)}\"*\n\n"
+            val bullet = "${idx + 1}. **$fileName** ($scorePct% match)\n   > *\"${cleanSnippet.take(160)}\"*\n\n"
             emit(bullet)
         }
 
-        val footer = if (onDeviceLlmEngine.isModelAvailable()) {
-            "*(Found via indexed chunk search • Tap card to Open, Delete, or Summarize with on-device LLM)*"
+        val footer = if (shouldUseGenerativeLlm()) {
+            "*(Found via indexed chunk search • Gemma LLM enabled for summaries)*"
         } else {
-            "*(Found via indexed chunk search • 100% on-device Okapi BM25 retrieval)*"
+            "*(Lite Mode: SQLite FTS4 + MiniLM INT8 • Enable Gemma LLM in Settings for generative prose)*"
         }
         emit("\n$footer")
-    }
-
-    /**
-     * Generates a summary for duplicate detection proposals
-     */
-    fun streamDuplicateExplanation(count: Int, bytesFormatted: String): Flow<String> = flow {
-        val msg = "Found **$count redundant files** consuming **$bytesFormatted** of storage. I've selected the most recent version of each file to keep while strictly protecting important tax, resume, and identity documents."
-        emit(msg)
-    }
-
-    /**
-     * Generates a summary for cleanup proposals
-     */
-    fun streamCleanupExplanation(targetFormatted: String, reclaimableFormatted: String): Flow<String> = flow {
-        val msg = "Analyzed storage to free up **$targetFormatted**. Identified **$reclaimableFormatted** of safe-to-clean items (unused APKs, stale caches, redundant files). Your protected documents are strictly excluded."
-        emit(msg)
-    }
+    }.flowOn(Dispatchers.IO)
 
     /**
      * Generates a concise on-device AI summary of a specific document's contents.
@@ -240,7 +351,7 @@ class RagEngine @Inject constructor(
 
         val digest = buildRepresentativeDigest(content)
 
-        if (onDeviceLlmEngine.isModelAvailable()) {
+        if (shouldUseGenerativeLlm()) {
             val modelName = onDeviceLlmEngine.getDetectedModelName() ?: "LLM"
             val userContent = """
                 You are Reiatsu, an intelligent on-device document assistant running locally on Android.
@@ -264,21 +375,22 @@ class RagEngine @Inject constructor(
                     emittedAny = true
                     emit(token)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
-                // Fallback to structured extractive summary
+                // Fallback to neural extractive summary
             }
 
             if (emittedAny) {
-                val modelName = onDeviceLlmEngine.getDetectedModelName() ?: "LLM"
                 emit("\n\n*(Summarized by on-device $modelName)*")
                 return@flow
             }
         }
 
-        // Structured synthesis generator when LLM is not loaded
+        // Lite Architecture: MiniLM-L6-v2 Neural Extractive MMR summary
         val summaryText = generateStructuredSummary(file, content)
         emit(summaryText)
-    }
+    }.flowOn(Dispatchers.IO)
 
     private fun formatTurnPrompt(modelName: String, userContent: String): String {
         val isGemma4 = modelName.contains("gemma-4", ignoreCase = true) ||
@@ -326,80 +438,78 @@ class RagEngine @Inject constructor(
     }
 
     /**
-     * Generates a high-quality, structured executive summary when the LLM is not loaded.
-     * Takes top introductory context and key informational sentences across the entire document.
+     * Generates a structured executive summary in Lite Mode (~200 MB RAM):
+     * uses all-MiniLM-L6-v2 INT8 embeddings + Maximal Marginal Relevance (MMR)
+     * to select central, non-redundant sentences across the whole document.
      */
-    private fun generateStructuredSummary(file: FileItem, content: String): String {
-        val sentences = content.split(Regex("(?<=[.!?\\n])\\s+"))
-            .map { it.trim() }
-            .filter { line ->
-                line.length in 25..350 &&
-                        !line.startsWith("http", ignoreCase = true) &&
-                        !line.startsWith("doi:", ignoreCase = true) &&
-                        !line.contains("Page ", ignoreCase = true) &&
-                        !line.contains("All rights reserved", ignoreCase = true)
-            }
-            .distinct()
+    private suspend fun generateStructuredSummary(file: FileItem, content: String): String {
+        val cleanSentences = ExtractiveSummarizer.splitCleanSentences(content)
+        val sampled = ExtractiveSummarizer.sampleRepresentativeSentences(cleanSentences, maxCount = 28)
+
+        textEmbeddingModel.loadModel()
+        val usedNeuralMmr = textEmbeddingModel.isNeuralOnnxActive && sampled.size >= 4
+
+        val selectedIndices = if (usedNeuralMmr) {
+            val embeddings = sampled.map { textEmbeddingModel.embed(it) }
+            ExtractiveSummarizer.selectKeySentencesMmr(sampled, embeddings, maxSentences = 5)
+        } else {
+            emptyList()
+        }
 
         val sb = StringBuilder()
         sb.append("📄 **Executive Summary: ${file.name}**\n\n")
 
-        // 1. Overview: Pick 1-2 clean sentences from the top
-        val topSentences = sentences.take(4).map { it.replace(Regex("^[•\\-→*\\d.]+\\s*"), "").trim() }
-            .filter { it.isNotBlank() }
-        val overview = if (topSentences.isNotEmpty()) {
-            topSentences.take(2).joinToString(" ") { it.trimEnd('.') + "." }
+        val cleanLine: (String) -> String = { raw ->
+            raw.replace(Regex("^[•\\-→*\\d.]+\\s*"), "").trim().trimEnd('.')
+        }
+
+        if (selectedIndices.isNotEmpty()) {
+            val overviewText = cleanSentences.firstOrNull { cleanLine(it).length >= 35 }
+                ?.let(cleanLine)
+                ?: cleanLine(sampled[selectedIndices.first()])
+            sb.append("📌 **Overview & Core Objective**:\n")
+            sb.append("$overviewText.\n\n")
+
+            val highlights = selectedIndices
+                .map { cleanLine(sampled[it]) }
+                .filter { it.length > 20 && !it.equals(overviewText, ignoreCase = true) }
+                .distinct()
+                .take(4)
+
+            if (highlights.isNotEmpty()) {
+                sb.append("🔑 **Key Takeaways (Neural Extractive MMR)**:\n")
+                for (h in highlights) {
+                    sb.append("• $h.\n")
+                }
+                sb.append("\n")
+            }
         } else {
-            content.take(200).trim() + "..."
+            val topSentences = cleanSentences.take(2).map(cleanLine).filter { it.isNotBlank() }
+            val overview = if (topSentences.isNotEmpty()) {
+                topSentences.joinToString(". ") + "."
+            } else {
+                content.take(220).trim()
+            }
+            sb.append("📌 **Overview & Core Objective**:\n$overview\n\n")
+
+            val highlights = cleanSentences.drop(2).take(4).map(cleanLine).filter { it.length > 25 }.distinct()
+            if (highlights.isNotEmpty()) {
+                sb.append("🔑 **Key Highlights**:\n")
+                for (h in highlights) {
+                    sb.append("• $h.\n")
+                }
+                sb.append("\n")
+            }
         }
 
-        sb.append("📌 **Overview & Core Objective**:\n")
-        sb.append("$overview\n\n")
-
-        // 2. Key Highlights: Informative scoring across body & conclusion
-        val keyKeywords = listOf(
-            "propose", "method", "system", "result", "found", "show", "analy", "key",
-            "feature", "design", "model", "develop", "conclud", "importan", "percent", "%",
-            "increas", "decreas", "benefit", "requir", "evaluat", "perform", "solut"
-        )
-
-        val candidateSentences = sentences.drop(2)
-        val scored = candidateSentences.map { s ->
-            val lower = s.lowercase()
-            var score = 0
-            for (kw in keyKeywords) {
-                if (lower.contains(kw)) score += 2
-            }
-            if (s.any { it.isDigit() }) score += 1
-            if (s.startsWith("•") || s.startsWith("-") || s.startsWith("*")) score += 2
-            Pair(s, score)
-        }.sortedByDescending { it.second }
-
-        val highlights = scored.map { it.first }
-            .map { it.replace(Regex("^[•\\-→*\\d.]+\\s*"), "").trim() }
-            .filter { it.isNotBlank() && it.length > 30 }
-            .distinct()
-            .take(4)
-
-        if (highlights.isNotEmpty()) {
-            sb.append("🔑 **Key Highlights & Main Takeaways**:\n")
-            for (h in highlights) {
-                sb.append("• ${h.trimEnd('.')}.\n")
-            }
-            sb.append("\n")
-        }
-
-        // 3. Document Scope & Guidance
         sb.append("📊 **Document Scope**:\n")
         sb.append("• Location: `${file.path}` (${file.formattedSize})\n")
 
-        val modelName = onDeviceLlmEngine.getDetectedModelName()
-        if (modelName != null) {
-            sb.append("*(Synthesized with on-device $modelName)*\n")
+        if (usedNeuralMmr) {
+            sb.append("*(Summarized locally with all-MiniLM-L6-v2 INT8 MMR • Lite Mode)*\n")
         } else {
-            sb.append("*(💡 Copy a Gemma `.litertlm` or `.bin` model into `/sdcard/StorageSense/models/` for full multi-paragraph generative reasoning)*\n")
+            sb.append("*(Extracted 100% locally on-device)*\n")
         }
-
         return sb.toString()
     }
 }

@@ -33,6 +33,6 @@ object FaceModule {
     @Provides
     @Singleton
     fun provideFaceClusterer(): FaceClusterer {
-        return FaceClusterer(threshold = 0.60f)
+        return FaceClusterer(threshold = 0.42f)
     }
 }

@@ -41,12 +41,11 @@ class TextChunker @Inject constructor() {
         while (startIndex < cleaned.length) {
             var endIndex = (startIndex + chunkSize).coerceAtMost(cleaned.length)
 
-            // If not at the end of the text, look for a natural break point backwards
+            // If not at the end of the text, look for a natural break point backwards without substring allocation
             if (endIndex < cleaned.length) {
-                val window = cleaned.substring(startIndex, endIndex)
-                val breakOffset = findBreakPoint(window)
-                if (breakOffset > (chunkSize / 2)) {
-                    endIndex = startIndex + breakOffset
+                val breakEnd = findBreakPoint(cleaned, startIndex, endIndex)
+                if (breakEnd - startIndex > (chunkSize / 2)) {
+                    endIndex = breakEnd
                 }
             }
 
@@ -66,23 +65,21 @@ class TextChunker @Inject constructor() {
         }
     }
 
-    private fun findBreakPoint(text: String): Int {
-        // Try paragraph break
-        val pBreak = text.lastIndexOf("\n\n")
-        if (pBreak != -1) return pBreak + 2
+    private fun findBreakPoint(text: String, start: Int, end: Int): Int {
+        val searchFrom = end - 1
 
-        // Try single newline
-        val nBreak = text.lastIndexOf('\n')
-        if (nBreak != -1) return nBreak + 1
+        val pBreak = text.lastIndexOf("\n\n", searchFrom)
+        if (pBreak >= start) return pBreak + 2
 
-        // Try sentence end
-        val sBreak = text.lastIndexOf(". ")
-        if (sBreak != -1) return sBreak + 2
+        val nBreak = text.lastIndexOf('\n', searchFrom)
+        if (nBreak >= start) return nBreak + 1
 
-        // Try whitespace
-        val wBreak = text.lastIndexOf(' ')
-        if (wBreak != -1) return wBreak + 1
+        val sBreak = text.lastIndexOf(". ", searchFrom)
+        if (sBreak >= start) return sBreak + 2
 
-        return text.length
+        val wBreak = text.lastIndexOf(' ', searchFrom)
+        if (wBreak >= start) return wBreak + 1
+
+        return end
     }
 }

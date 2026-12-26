@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.FloatBuffer
@@ -29,41 +30,54 @@ class MobileCLIPModel @Inject constructor(
         val STD = floatArrayOf(0.26862954f, 0.26130258f, 0.27577711f)
     }
 
-    private var ortEnvironment: OrtEnvironment? = null
-    private var ortSession: OrtSession? = null
-    private var isLoaded = false
+    @Volatile private var ortEnvironment: OrtEnvironment? = null
+    @Volatile private var ortSession: OrtSession? = null
+    @Volatile private var isLoaded = false
+    private val loadMutex = kotlinx.coroutines.sync.Mutex()
 
     suspend fun loadModel() = withContext(Dispatchers.IO) {
         if (isLoaded) return@withContext
-
-        try {
-            val modelBytes = try {
-                context.assets.open(MODEL_ASSET_PATH).use { it.readBytes() }
-            } catch (e: Exception) {
-                val externalModel = File(context.getExternalFilesDir(null), "models/mobileclip_s2.onnx")
-                if (externalModel.exists()) externalModel.readBytes() else null
-            }
-
-            if (modelBytes != null) {
-                ortEnvironment = OrtEnvironment.getEnvironment()
-                val sessionOptions = OrtSession.SessionOptions().apply {
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    setIntraOpNumThreads(2)
+        loadMutex.withLock {
+            if (isLoaded) return@withLock
+            try {
+                val modelBytes = try {
+                    context.assets.open(MODEL_ASSET_PATH).use { it.readBytes() }
+                } catch (_: Exception) {
+                    val externalModel = File(context.getExternalFilesDir(null), "models/mobileclip_s2.onnx")
+                    if (externalModel.exists()) externalModel.readBytes() else null
                 }
-                ortSession = ortEnvironment?.createSession(modelBytes, sessionOptions)
+
+                if (modelBytes != null) {
+                    ortEnvironment = OrtEnvironment.getEnvironment()
+                    val sessionOptions = OrtSession.SessionOptions().apply {
+                        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                        setIntraOpNumThreads(2)
+                    }
+                    ortSession = ortEnvironment?.createSession(modelBytes, sessionOptions)
+                }
+            } catch (_: Exception) {
+            } finally {
+                isLoaded = true
             }
-            isLoaded = true
-        } catch (e: Exception) {
-            isLoaded = true
         }
     }
 
     suspend fun embedImage(imageFile: File): FloatArray = withContext(Dispatchers.IO) {
-        val bitmap = BitmapFactory.decodeFile(imageFile.absolutePath) ?: return@withContext FloatArray(EMBEDDING_DIM)
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(imageFile.absolutePath, boundsOpts)
+        val maxDim = kotlin.math.max(boundsOpts.outWidth, boundsOpts.outHeight)
+        if (maxDim <= 0) return@withContext FloatArray(EMBEDDING_DIM)
+
+        var sample = 1
+        while (maxDim / (sample * 2) >= IMAGE_SIZE) sample *= 2
+        val bitmap = BitmapFactory.decodeFile(
+            imageFile.absolutePath,
+            BitmapFactory.Options().apply { inSampleSize = sample }
+        ) ?: return@withContext FloatArray(EMBEDDING_DIM)
         try {
             embedBitmap(bitmap)
         } finally {
-            bitmap.recycle()
+            if (!bitmap.isRecycled) bitmap.recycle()
         }
     }
 
@@ -71,29 +85,31 @@ class MobileCLIPModel @Inject constructor(
         if (!isLoaded) loadModel()
 
         val cropped = centerCrop(bitmap, IMAGE_SIZE, IMAGE_SIZE)
-        val tensorData = preprocessBitmap(cropped)
-        if (cropped != bitmap) {
-            cropped.recycle()
+        val tensorData = try {
+            preprocessBitmap(cropped)
+        } finally {
+            if (cropped !== bitmap && !cropped.isRecycled) cropped.recycle()
         }
 
         val session = ortSession
         val env = ortEnvironment
 
         if (session != null && env != null) {
+            var tensor: OnnxTensor? = null
+            var result: OrtSession.Result? = null
             try {
                 val shape = longArrayOf(1, 3, IMAGE_SIZE.toLong(), IMAGE_SIZE.toLong())
-                val tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(tensorData), shape)
+                tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(tensorData), shape)
 
-                val result = session.run(mapOf("image" to tensor))
+                result = session.run(mapOf("image" to tensor))
+                @Suppress("UNCHECKED_CAST")
                 val output = result[0].value as Array<FloatArray>
-                val embedding = output[0]
-
-                tensor.close()
-                result.close()
-
-                return@withContext normalize(embedding)
-            } catch (e: Exception) {
+                return@withContext normalize(output[0])
+            } catch (_: Exception) {
                 // fallback
+            } finally {
+                try { result?.close() } catch (_: Exception) {}
+                try { tensor?.close() } catch (_: Exception) {}
             }
         }
 
@@ -101,32 +117,27 @@ class MobileCLIPModel @Inject constructor(
     }
 
     /**
-     * Center crops the bitmap to targetWidth x targetHeight (does not stretch)
+     * Center crops the bitmap to targetWidth x targetHeight safely guarding against float rounding.
      */
     fun centerCrop(src: Bitmap, targetWidth: Int, targetHeight: Int): Bitmap {
-        val width = src.width
-        val height = src.height
+        val width = src.width.coerceAtLeast(1)
+        val height = src.height.coerceAtLeast(1)
 
-        val scale = Math.max(targetWidth.toFloat() / width, targetHeight.toFloat() / height)
-        val scaledWidth = scale * width
-        val scaledHeight = scale * height
+        val scale = kotlin.math.max(targetWidth.toFloat() / width, targetHeight.toFloat() / height)
+        val scaledWidth = kotlin.math.ceil((scale * width).toDouble()).toInt().coerceAtLeast(targetWidth)
+        val scaledHeight = kotlin.math.ceil((scale * height).toDouble()).toInt().coerceAtLeast(targetHeight)
 
-        val left = (scaledWidth - targetWidth) / 2
-        val top = (scaledHeight - targetHeight) / 2
+        val left = ((scaledWidth - targetWidth) / 2).coerceIn(0, scaledWidth - targetWidth)
+        val top = ((scaledHeight - targetHeight) / 2).coerceIn(0, scaledHeight - targetHeight)
 
-        val scaledBitmap = Bitmap.createScaledBitmap(src, scaledWidth.toInt(), scaledHeight.toInt(), true)
-        val cropped = Bitmap.createBitmap(scaledBitmap, left.toInt(), top.toInt(), targetWidth, targetHeight)
-
-        if (scaledBitmap != src && scaledBitmap != cropped) {
-            scaledBitmap.recycle()
+        val scaledBitmap = Bitmap.createScaledBitmap(src, scaledWidth, scaledHeight, true)
+        return try {
+            Bitmap.createBitmap(scaledBitmap, left, top, targetWidth, targetHeight)
+        } finally {
+            if (scaledBitmap !== src && !scaledBitmap.isRecycled) scaledBitmap.recycle()
         }
-
-        return cropped
     }
 
-    /**
-     * Converts Bitmap pixels into normalized [1, 3, 256, 256] planar float array (NCHW format)
-     */
     fun preprocessBitmap(bitmap: Bitmap): FloatArray {
         val pixels = IntArray(IMAGE_SIZE * IMAGE_SIZE)
         bitmap.getPixels(pixels, 0, IMAGE_SIZE, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
@@ -134,7 +145,6 @@ class MobileCLIPModel @Inject constructor(
         val totalPixels = IMAGE_SIZE * IMAGE_SIZE
         val nchw = FloatArray(3 * totalPixels)
 
-        val rOffset = 0
         val gOffset = totalPixels
         val bOffset = 2 * totalPixels
 
@@ -144,7 +154,7 @@ class MobileCLIPModel @Inject constructor(
             val g = ((pixel shr 8) and 0xFF) / 255.0f
             val b = (pixel and 0xFF) / 255.0f
 
-            nchw[rOffset + i] = (r - MEAN[0]) / STD[0]
+            nchw[i] = (r - MEAN[0]) / STD[0]
             nchw[gOffset + i] = (g - MEAN[1]) / STD[1]
             nchw[bOffset + i] = (b - MEAN[2]) / STD[2]
         }
@@ -154,24 +164,19 @@ class MobileCLIPModel @Inject constructor(
 
     fun generateFallbackVisualEmbedding(bitmap: Bitmap): FloatArray {
         val vector = FloatArray(EMBEDDING_DIM)
-        // Compute color histogram + spatial brightness moments
         val width = bitmap.width
         val height = bitmap.height
-        val stepX = (width / 16).coerceAtLeast(1)
-        val stepY = (height / 16).coerceAtLeast(1)
+        val stepX = (width / 13).coerceAtLeast(1)
+        val stepY = (height / 13).coerceAtLeast(1)
 
         var idx = 0
-        for (y in 0 until height step stepY) {
+        outer@ for (y in 0 until height step stepY) {
             for (x in 0 until width step stepX) {
-                if (idx >= EMBEDDING_DIM - 3) break
+                if (idx > EMBEDDING_DIM - 3) break@outer
                 val pixel = bitmap.getPixel(x, y)
-                val r = ((pixel shr 16) and 0xFF) / 255f
-                val g = ((pixel shr 8) and 0xFF) / 255f
-                val b = (pixel and 0xFF) / 255f
-
-                vector[idx++] += r
-                vector[idx++] += g
-                vector[idx++] += b
+                vector[idx++] = ((pixel shr 16) and 0xFF) / 255f
+                vector[idx++] = ((pixel shr 8) and 0xFF) / 255f
+                vector[idx++] = (pixel and 0xFF) / 255f
             }
         }
 
@@ -203,10 +208,9 @@ class MobileCLIPModel @Inject constructor(
     }
 
     fun unload() {
-        ortSession?.close()
+        try { ortSession?.close() } catch (_: Exception) {}
         ortSession = null
-        ortEnvironment?.close()
-        ortEnvironment = null
+        // Never close shared OrtEnvironment singleton
         isLoaded = false
     }
 }

@@ -26,19 +26,18 @@ class FaceEmbeddingEngine @Inject constructor(
         private const val TAG = "FaceEmbeddingEngine"
     }
 
-    private var env: OrtEnvironment? = null
-    private var session: OrtSession? = null
-    private var isInitialized = false
+    @Volatile private var env: OrtEnvironment? = null
+    @Volatile private var session: OrtSession? = null
+    @Volatile private var isInitialized = false
 
     @Synchronized
     private fun initSession() {
-        if (isInitialized && session != null) return
+        if (isInitialized) return
 
         try {
-            // Load from assets or fallback to external storage
             val modelBytes = try {
                 context.assets.open(MODEL_ASSET_PATH).use { it.readBytes() }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 val externalModel = File("/sdcard/StorageSense/models/face_recognition_sface_int8.onnx")
                 if (externalModel.exists()) externalModel.readBytes() else null
             }
@@ -50,13 +49,14 @@ class FaceEmbeddingEngine @Inject constructor(
                     setIntraOpNumThreads(2)
                 }
                 session = env?.createSession(modelBytes, sessionOptions)
-                isInitialized = true
                 Log.i(TAG, "OpenCV SFace INT8 Face Model loaded successfully (${modelBytes.size} bytes)")
             } else {
                 Log.w(TAG, "Face recognition model not found in assets or external storage")
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to initialize FaceEmbeddingEngine: ${e.message}", e)
+        } finally {
+            isInitialized = true
         }
     }
 
@@ -67,58 +67,55 @@ class FaceEmbeddingEngine @Inject constructor(
         val sess = session ?: return@withContext null
         val environment = env ?: return@withContext null
 
+        var resized: Bitmap? = null
+        var inputTensor: OnnxTensor? = null
+        var result: OrtSession.Result? = null
         try {
-            // SFace input is 112x112 RGB
-            val resized = if (faceBitmap.width == INPUT_SIZE && faceBitmap.height == INPUT_SIZE) {
+            // OpenCV SFace takes 112x112 BGR pixels in [0.0, 255.0]; mean/scale is inside the graph
+            resized = if (faceBitmap.width == INPUT_SIZE && faceBitmap.height == INPUT_SIZE) {
                 faceBitmap
             } else {
                 Bitmap.createScaledBitmap(faceBitmap, INPUT_SIZE, INPUT_SIZE, true)
             }
 
-            // NCHW format: [1, 3, 112, 112]
-            val imgData = FloatBuffer.allocate(1 * 3 * INPUT_SIZE * INPUT_SIZE)
-            val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
+            val planeSize = INPUT_SIZE * INPUT_SIZE
+            val floatArray = FloatArray(3 * planeSize)
+            val pixels = IntArray(planeSize)
             resized.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
 
-            for (i in 0 until INPUT_SIZE) {
-                for (j in 0 until INPUT_SIZE) {
-                    val pixel = pixels[i * INPUT_SIZE + j]
-                    // Normalize RGB to [-1.0, 1.0]
-                    val r = (((pixel shr 16) and 0xFF) - 127.5f) / 128.0f
-                    val g = (((pixel shr 8) and 0xFF) - 127.5f) / 128.0f
-                    val b = ((pixel and 0xFF) - 127.5f) / 128.0f
-
-                    imgData.put(i * INPUT_SIZE + j, r)
-                    imgData.put(INPUT_SIZE * INPUT_SIZE + i * INPUT_SIZE + j, g)
-                    imgData.put(2 * INPUT_SIZE * INPUT_SIZE + i * INPUT_SIZE + j, b)
-                }
+            for (idx in 0 until planeSize) {
+                val pixel = pixels[idx]
+                floatArray[idx] = (pixel and 0xFF).toFloat()
+                floatArray[planeSize + idx] = ((pixel shr 8) and 0xFF).toFloat()
+                floatArray[2 * planeSize + idx] = ((pixel shr 16) and 0xFF).toFloat()
             }
 
             val inputName = sess.inputNames.iterator().next()
-            val inputTensor = OnnxTensor.createTensor(environment, imgData, longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong()))
+            inputTensor = OnnxTensor.createTensor(
+                environment,
+                FloatBuffer.wrap(floatArray),
+                longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
+            )
 
-            val result = sess.run(mapOf(inputName to inputTensor))
+            result = sess.run(mapOf(inputName to inputTensor))
             val rawOutput = result.get(0).value
 
-            result.close()
-            inputTensor.close()
-
             val vector: FloatArray? = when (rawOutput) {
-                is Array<*> -> {
-                    (rawOutput.firstOrNull() as? FloatArray)
-                }
+                is Array<*> -> rawOutput.firstOrNull() as? FloatArray
                 is FloatArray -> rawOutput
                 else -> null
             }
 
-            if (vector != null) {
-                normalize(vector)
-            } else {
-                null
-            }
+            vector?.let { normalize(it) }
         } catch (e: Exception) {
             Log.e(TAG, "Error generating face embedding: ${e.message}")
             null
+        } finally {
+            try { result?.close() } catch (_: Exception) {}
+            try { inputTensor?.close() } catch (_: Exception) {}
+            if (resized != null && resized !== faceBitmap && !resized.isRecycled) {
+                resized.recycle()
+            }
         }
     }
 

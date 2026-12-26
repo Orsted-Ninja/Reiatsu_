@@ -7,25 +7,41 @@ import androidx.room.Query
 import com.storagesense.app.data.local.room.entity.DocumentChunkEntity
 
 @Dao
-interface DocumentChunkDao {
+abstract class DocumentChunkDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertChunk(chunk: DocumentChunkEntity): Long
+    abstract suspend fun insertChunk(chunk: DocumentChunkEntity): Long
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertAll(chunks: List<DocumentChunkEntity>)
+    abstract suspend fun insertAll(chunks: List<DocumentChunkEntity>)
 
     @Query("SELECT * FROM document_chunks WHERE fileId = :fileId ORDER BY chunkIndex ASC")
-    suspend fun getChunksForFile(fileId: Long): List<DocumentChunkEntity>
+    abstract suspend fun getChunksForFile(fileId: Long): List<DocumentChunkEntity>
 
-    @Query("SELECT * FROM document_chunks WHERE embedding IS NOT NULL LIMIT 500")
-    suspend fun getAllChunksWithEmbeddings(): List<DocumentChunkEntity>
+    @Query("SELECT * FROM document_chunks WHERE embedding IS NOT NULL AND id > :afterId ORDER BY id ASC LIMIT :limit")
+    protected abstract suspend fun getEmbeddedPage(afterId: Long, limit: Int): List<DocumentChunkEntity>
+
+    suspend fun getAllChunksWithEmbeddings(): List<DocumentChunkEntity> {
+        val result = mutableListOf<DocumentChunkEntity>()
+        var afterId = 0L
+        while (result.size < 4000) {
+            val page = getEmbeddedPage(afterId, 250)
+            if (page.isEmpty()) break
+            result.addAll(page)
+            afterId = page.last().id
+            if (page.size < 250) break
+        }
+        return result
+    }
+
+    @Query("SELECT COUNT(*) FROM document_chunks WHERE embedding IS NOT NULL")
+    abstract suspend fun getEmbeddedChunkCount(): Int
 
     @Query("DELETE FROM document_chunks WHERE fileId = :fileId")
-    suspend fun deleteForFile(fileId: Long)
+    abstract suspend fun deleteForFile(fileId: Long)
 
     @Query("SELECT COUNT(*) FROM document_chunks")
-    suspend fun getTotalChunkCount(): Int
+    abstract suspend fun getTotalChunkCount(): Int
 
     @Query("SELECT DISTINCT fileId FROM document_chunks")
-    suspend fun getChunkedFileIds(): List<Long>
+    abstract suspend fun getChunkedFileIds(): List<Long>
 }

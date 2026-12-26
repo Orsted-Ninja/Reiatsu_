@@ -129,11 +129,8 @@ class IndexingPipeline @Inject constructor(
 
             var contentText = extraction.fullText
             if ((extraction.needsOcrFallback || contentText.length < 50) && fileItem.category == FileCategory.DOCUMENT_PDF) {
-                val isTargetIdentity = fileItem.name.contains("aadhar", ignoreCase = true) ||
-                        fileItem.name.contains("aadhaar", ignoreCase = true) ||
-                        fileItem.name.contains("pan", ignoreCase = true)
-                if (isTargetIdentity && file.length() < 10L * 1024L * 1024L) {
-                    val ocr = ocrEngine.recognizePdf(file, maxPages = 1)
+                if (isHighSignalScanPdf(fileItem.name) && file.length() < 5L * 1024L * 1024L) {
+                    val ocr = ocrEngine.recognizePdf(file, maxPages = 2)
                     if (ocr.fullText.isNotBlank()) {
                         contentText = ocr.fullText
                     }
@@ -200,6 +197,70 @@ class IndexingPipeline @Inject constructor(
             }
         } catch (e: Exception) {
             // Ignore face detection errors for individual files
+        }
+    }
+
+    /**
+     * Lazy on-demand text/OCR lookup & extraction when inspecting a file in details,
+     * avoiding scan-time OCR cost for huge PDFs or unread photos.
+     */
+    suspend fun getOrExtractReadableText(fileItem: FileItem): String = withContext(Dispatchers.IO) {
+        val file = File(fileItem.path)
+        val stored = searchRepository.getStoredTextForFile(fileItem.id)
+        if (!stored.isNullOrBlank() && stored != fileItem.name) {
+            return@withContext stored
+        }
+        if (!file.exists() || !file.canRead()) return@withContext ""
+
+        val isImage = fileItem.category == FileCategory.IMAGE_PHOTO ||
+            fileItem.category == FileCategory.IMAGE_SCREENSHOT ||
+            fileItem.extension.lowercase() in setOf("jpg", "jpeg", "png", "webp", "bmp", "heic")
+
+        if (isImage) {
+            val ocr = ocrEngine.recognizeText(file)
+            if (ocr.fullText.isNotBlank()) {
+                val realId = if (fileItem.id != 0L) fileItem.id else fileRepository.insertOrUpdate(fileItem)
+                if (realId != 0L) {
+                    searchRepository.indexImage(realId, ocr.fullText, null)
+                }
+            }
+            return@withContext ocr.fullText
+        }
+
+        val extractor = extractorFactory.getExtractor(fileItem.extension)
+        val extracted = extractor?.extractText(file)?.fullText.orEmpty().trim()
+        if (extracted.length >= 40) {
+            return@withContext extracted.take(12_000)
+        }
+
+        if (fileItem.category == FileCategory.DOCUMENT_PDF && file.length() < 15L * 1024L * 1024L) {
+            val ocr = ocrEngine.recognizePdf(file, maxPages = 3)
+            if (ocr.fullText.isNotBlank()) {
+                val realId = if (fileItem.id != 0L) fileItem.id else fileRepository.insertOrUpdate(fileItem)
+                if (realId != 0L) {
+                    val chunks = textChunker.chunk(ocr.fullText).map { it.text }.take(20)
+                    if (chunks.isNotEmpty()) {
+                        searchRepository.indexDocumentText(realId, fileItem.name, chunks, null)
+                    }
+                }
+                return@withContext ocr.fullText
+            }
+        }
+        extracted
+    }
+
+    companion object {
+        private val SCANNED_PDF_HINTS = setOf(
+            "aadhar", "aadhaar", "pan", "passport", "license", "licence",
+            "receipt", "invoice", "bill", "ticket", "marklist", "grade",
+            "result", "certificate", "scan", "scanned", "camscanner", "docscanner"
+        )
+
+        fun isHighSignalScanPdf(fileName: String): Boolean {
+            val tokens = fileName.lowercase().split(Regex("[^a-z0-9]+")).filter { it.isNotBlank() }
+            return tokens.any { t ->
+                t in SCANNED_PDF_HINTS || SCANNED_PDF_HINTS.any { hint -> hint.length >= 4 && t.startsWith(hint) }
+            }
         }
     }
 }

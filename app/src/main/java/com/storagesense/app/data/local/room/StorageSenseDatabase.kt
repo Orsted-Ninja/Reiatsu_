@@ -19,7 +19,7 @@ import com.storagesense.app.data.local.room.entity.ImageIndexEntity
         ActionLogEntity::class,
         com.storagesense.app.ai.face.FaceClusterEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -37,6 +37,13 @@ abstract class StorageSenseDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE face_clusters ADD COLUMN personName TEXT DEFAULT NULL")
                 db.execSQL("ALTER TABLE face_clusters ADD COLUMN thumbnailPath TEXT DEFAULT NULL")
+            }
+        }
+
+        private val MIGRATION_6_7 = object : androidx.room.migration.Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_face_clusters_imagePath ON face_clusters (imagePath)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_face_clusters_personClusterId ON face_clusters (personClusterId)")
             }
         }
 
@@ -80,7 +87,7 @@ abstract class StorageSenseDatabase : RoomDatabase() {
                             )
                         }
                     })
-                    .addMigrations(MIGRATION_5_6)
+                    .addMigrations(MIGRATION_5_6, MIGRATION_6_7)
                     .fallbackToDestructiveMigration()
                     .build()
                 INSTANCE = instance

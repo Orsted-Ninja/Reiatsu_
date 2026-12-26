@@ -13,9 +13,20 @@ class IntentParser @Inject constructor(
     private val gson: Gson,
     private val llmEngine: OnDeviceLlmEngine? = null
 ) {
+    companion object {
+        private val SUMMARY_PREFIX_REGEX = Regex("(?i)^(summarize|summary of|give me a summary of|tell me about|briefly explain)\\s+(all\\s+)?(my\\s+)?")
+        private val SIZE_FILTER_REGEX = Regex("(larger|bigger|greater|>|over)\\s+(than\\s+)?(\\d+(\\.\\d+)?\\s*(gb|mb))", RegexOption.IGNORE_CASE)
+        private val CLEANUP_INTENT_REGEX = Regex("\\b(clean\\s*up|cleanup|free\\s+up|clear\\s+space)\\b|^clean\\b|\\bclean\\s+(cache|junk|storage|trash|files)\\b", RegexOption.IGNORE_CASE)
+        private val DEDUP_INTENT_REGEX = Regex("\\b(dedup|deduplicate|dupes?)\\b|^(find|show|remove|delete|detect)\\s+(all\\s+)?duplicates?\\b|\\bduplicate\\s+(files|photos|videos|images|docs)\\b", RegexOption.IGNORE_CASE)
+        private val DELETE_CLEAN_REGEX = Regex("(?i)^(delete|remove|trash)\\s+")
+        private val DEDUP_STRIP_REGEX = Regex("(?i)(remove|find|delete|show|detect)\\s+(all\\s+)?(duplicate[s]?|dupe[s]?)\\s*(of|in)?")
+        private val SEARCH_PREFIX_REGEX = Regex("(?i)^(find|search|show|get|list|locate|display|what is|what are|where is|tell me|give me)\\s+(all\\s+)?(my\\s+)?")
+        private val SIZE_UNIT_REGEX = Regex("(\\d+(\\.\\d+)?)\\s*(gb|mb|kb)", RegexOption.IGNORE_CASE)
+    }
+
     /**
      * Parses natural language user input into a strongly-typed StorageIntent.
-     * Uses deterministic fast-paths for instant response, and Gemma on-device LLM for complex queries.
+     * Uses deterministic fast-paths for instant response, and Gemma on-device LLM only when enabled.
      */
     suspend fun parse(userInput: String, useLlm: Boolean = true): StorageIntent {
         val raw = userInput.trim()
@@ -40,10 +51,26 @@ class IntentParser @Inject constructor(
 
         // 0.2 Document / Notes Summarization Fast-path
         if (lower.startsWith("summarize") || lower.startsWith("summary of") || lower.contains("give me a summary") || lower.contains("briefly explain")) {
-            val query = raw.replace(Regex("(?i)^(summarize|summary of|give me a summary of|tell me about|briefly explain)\\s+(all\\s+)?(my\\s+)?"), "").trim()
-            if (query.isNotEmpty() && !query.contains("storage", ignoreCase = true) && !query.contains("space", ignoreCase = true)) {
+            val query = raw.replace(SUMMARY_PREFIX_REGEX, "").trim()
+            if (query.isNotEmpty() && !lower.contains("storage") && !lower.contains("space")) {
                 return StorageIntent.Summarize(query = query)
             }
+        }
+
+        // 0.5 Destructive / Action Fast-Paths MUST run before folder/app filters (e.g. "delete whatsapp videos")
+        if (DEDUP_INTENT_REGEX.containsMatchIn(lower)) {
+            val cleanQuery = raw.replace(DEDUP_STRIP_REGEX, "").trim()
+            return StorageIntent.Deduplicate(targetQuery = cleanQuery.ifEmpty { null })
+        }
+
+        if (CLEANUP_INTENT_REGEX.containsMatchIn(lower)) {
+            val targetBytes = parseBytes(raw) ?: (5L * 1024L * 1024L * 1024L)
+            return StorageIntent.Cleanup(targetBytes = targetBytes)
+        }
+
+        if (lower.startsWith("delete ") || lower.startsWith("remove ") || lower.startsWith("trash ")) {
+            val query = raw.replace(DELETE_CLEAN_REGEX, "").trim()
+            return StorageIntent.Delete(query = query, permanent = false)
         }
 
         // 1. Storage Audit & Space Breakdown
@@ -53,17 +80,26 @@ class IntentParser @Inject constructor(
             return StorageIntent.Audit(showLargest = true)
         }
 
-        // 2. Largest files / Size queries
-        if (lower.contains("largest files") || lower.contains("biggest files") ||
-            lower.contains("heavy files") || lower.contains("large files") || lower.contains("top files")) {
-            return StorageIntent.Filter(minSizeBytes = 0L, label = "Largest files on your device")
+        // 2. Largest / Sized files queries (preserving media category if present)
+        val detectedCategory = when {
+            lower.contains("video") -> FileCategory.VIDEO
+            lower.contains("photo") || lower.contains("picture") || lower.contains("image") -> FileCategory.IMAGE_PHOTO
+            lower.contains("pdf") -> FileCategory.DOCUMENT_PDF
+            lower.contains("audio") || lower.contains("music") -> FileCategory.AUDIO
+            else -> null
         }
 
-        val sizeMatch = Regex("(larger|bigger|greater|>|over)\\s+(than\\s+)?(\\d+(\\.\\d+)?\\s*(gb|mb))", RegexOption.IGNORE_CASE).find(lower)
+        if (lower.contains("largest") || lower.contains("biggest") ||
+            lower.contains("heavy files") || lower.contains("large files") || lower.contains("top files")) {
+            val title = if (detectedCategory != null) "Largest ${detectedCategory.name.replace('_', ' ')} files" else "Largest files on your device"
+            return StorageIntent.Filter(category = detectedCategory, minSizeBytes = 0L, label = title)
+        }
+
+        val sizeMatch = SIZE_FILTER_REGEX.find(lower)
         if (sizeMatch != null) {
             val bytes = parseBytes(sizeMatch.value)
             if (bytes != null) {
-                return StorageIntent.Filter(minSizeBytes = bytes, label = "Files ${sizeMatch.value}")
+                return StorageIntent.Filter(category = detectedCategory, minSizeBytes = bytes, label = "Files ${sizeMatch.value}")
             }
         }
 
@@ -83,45 +119,25 @@ class IntentParser @Inject constructor(
             return StorageIntent.Filter(folderKeyword = "telegram", label = "Telegram Downloads & Media")
         }
 
-        // 3.5 Deterministic Action Fast-Paths (instant response without waiting on LLM)
-        val isDeduplicate = lower.contains("duplicate") || lower.contains("dupe") || lower.contains("dedup")
-        val isCleanup = lower.contains("clean") || lower.contains("free up") || lower.contains("clear space")
-        val isDelete = lower.startsWith("delete") || lower.startsWith("remove") || lower.startsWith("trash")
-
-        if (isDeduplicate) {
-            val cleanQuery = raw.replace(Regex("(?i)(remove|find|delete|show|detect)\\s+(all\\s+)?(duplicate[s]?|dupe[s]?)\\s*(of|in)?"), "").trim()
-            return StorageIntent.Deduplicate(targetQuery = cleanQuery.ifEmpty { null })
-        }
-
-        if (isCleanup) {
-            val targetBytes = parseTargetBytes(raw) ?: (5L * 1024L * 1024L * 1024L)
-            return StorageIntent.Cleanup(targetBytes = targetBytes)
-        }
-
-        if (isDelete) {
-            val query = raw.replace(Regex("(?i)^(delete|remove|trash)\\s+"), "").trim()
-            return StorageIntent.Delete(query = query, permanent = false)
-        }
-
         if (lower.contains("inspect archive") || lower == "archives") {
             return StorageIntent.Filter(category = FileCategory.ARCHIVE, label = "Archive Files (.zip, .rar, .7z)")
         }
 
-        // 4. If On-Device Gemma LLM is available, use it for complex natural language queries
-        if (useLlm && llmEngine != null && llmEngine.isModelAvailable()) {
+        // 4. Optional On-Device Gemma LLM only when explicitly enabled
+        if (useLlm && llmEngine != null && llmEngine.isGemmaEnabledByUser() && llmEngine.isModelAvailable()) {
             val prompt = """
 You are the StorageSense intent classifier. The user wants to manage their Android files.
 Analyze this input: "$raw"
 Output ONLY a valid JSON object with an "action" and "query" or other parameters. No markdown formatting or explanation.
 
 Actions:
-- SEARCH: User wants to find files or answers from files (e.g. "find pdfs", "my deep learning notes", "what is my aadhar number") -> {"action": "SEARCH", "query": "aadhar number", "is_image": false}
-- DEDUPLICATE: User wants to find/remove duplicates (e.g. "dedup downloads") -> {"action": "DEDUPLICATE", "query": "downloads"}
-- CLEANUP: User wants to free up space (e.g. "free up 2 gb") -> {"action": "CLEANUP", "target_gb": 2.0}
-- DELETE: User wants to delete something specific (e.g. "delete old assignments") -> {"action": "DELETE", "query": "old assignments"}
-- SUMMARIZE: User asks to summarize a document, topic, or file (e.g. "summarize my deep learning notes") -> {"action": "SUMMARIZE", "query": "deep learning notes"}
+- SEARCH: User wants to find files or answers from files -> {"action": "SEARCH", "query": "aadhar number", "is_image": false}
+- DEDUPLICATE: User wants to find/remove duplicates -> {"action": "DEDUPLICATE", "query": "downloads"}
+- CLEANUP: User wants to free up space -> {"action": "CLEANUP", "target_gb": 2.0}
+- DELETE: User wants to delete something specific -> {"action": "DELETE", "query": "old assignments"}
+- SUMMARIZE: User asks to summarize a document -> {"action": "SUMMARIZE", "query": "deep learning notes"}
 - UNDO: User wants to reverse a deletion -> {"action": "UNDO", "query": ""}
-- AUDIT: User asks for an overview of storage space or what is taking up space (e.g. "what is taking up space", "storage overview") -> {"action": "AUDIT", "query": ""}
+- AUDIT: User asks for storage overview -> {"action": "AUDIT", "query": ""}
 
 Output JSON:
 """.trimIndent()
@@ -131,53 +147,50 @@ Output JSON:
                 llmEngine.streamGenerate(prompt).collect { chunk ->
                     jsonResponse += chunk
                 }
-                val cleanJson = jsonResponse.replace("```json", "").replace("```", "").trim()
+                val startIdx = jsonResponse.indexOf('{')
+                val endIdx = jsonResponse.lastIndexOf('}')
+                val cleanJson = if (startIdx != -1 && endIdx > startIdx) {
+                    jsonResponse.substring(startIdx, endIdx + 1)
+                } else {
+                    jsonResponse.replace("```json", "").replace("```", "").trim()
+                }
                 tryParseJson(cleanJson)?.let { return it }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Fallback to pattern matching
             }
         }
 
         // 5. Clean search query prefix fallback
-        val cleanQuery = raw
-            .replace(Regex("(?i)^(find|search|show|get|list|locate|display|what is|what are|where is|tell me|give me)\\s+(all\\s+)?(my\\s+)?"), "")
-            .trim()
-
+        val cleanQuery = raw.replace(SEARCH_PREFIX_REGEX, "").trim()
         return StorageIntent.Search(query = cleanQuery.ifEmpty { raw })
     }
 
     private fun tryParseJson(jsonStr: String): StorageIntent? {
         return try {
-            val obj = gson.fromJson(jsonStr, JsonObject::class.java)
-            val action = obj.get("action")?.asString?.uppercase() ?: "SEARCH"
-            val query = obj.get("query")?.asString ?: ""
+            val obj = gson.fromJson(jsonStr, JsonObject::class.java) ?: return null
+            val action = obj.get("action")?.takeIf { !it.isJsonNull }?.asString?.uppercase() ?: "SEARCH"
+            val query = obj.get("query")?.takeIf { !it.isJsonNull }?.asString ?: ""
 
             when (action) {
                 "SEARCH" -> {
-                    val isImage = obj.get("is_image")?.asBoolean ?: false
+                    val isImage = obj.get("is_image")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
                     StorageIntent.Search(query = query, isImageSearch = isImage)
                 }
-                "DEDUPLICATE" -> {
-                    StorageIntent.Deduplicate(targetQuery = query.ifEmpty { null })
-                }
+                "DEDUPLICATE" -> StorageIntent.Deduplicate(targetQuery = query.ifEmpty { null })
                 "CLEANUP" -> {
-                    val gb = obj.get("target_gb")?.asFloat ?: 5.0f
+                    val gb = obj.get("target_gb")?.takeIf { !it.isJsonNull }?.asFloat ?: 5.0f
                     val targetBytes = (gb * 1024L * 1024L * 1024L).toLong()
                     StorageIntent.Cleanup(targetBytes = targetBytes)
                 }
                 "DELETE" -> {
-                    val permanent = obj.get("permanent")?.asBoolean ?: false
+                    val permanent = obj.get("permanent")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
                     StorageIntent.Delete(query = query, permanent = permanent)
                 }
-                "SUMMARIZE" -> {
-                    StorageIntent.Summarize(query = query)
-                }
-                "AUDIT" -> {
-                    StorageIntent.Audit()
-                }
-                "UNDO" -> {
-                    StorageIntent.Undo()
-                }
+                "SUMMARIZE" -> StorageIntent.Summarize(query = query)
+                "AUDIT" -> StorageIntent.Audit()
+                "UNDO" -> StorageIntent.Undo()
                 else -> null
             }
         } catch (_: Exception) {
@@ -186,7 +199,7 @@ Output JSON:
     }
 
     private fun parseBytes(text: String): Long? {
-        val numMatch = Regex("(\\d+(\\.\\d+)?)\\s*(gb|mb|kb)", RegexOption.IGNORE_CASE).find(text) ?: return null
+        val numMatch = SIZE_UNIT_REGEX.find(text) ?: return null
         val num = numMatch.groupValues[1].toDoubleOrNull() ?: return null
         val unit = numMatch.groupValues[3].uppercase()
         return when (unit) {
@@ -195,9 +208,5 @@ Output JSON:
             "KB" -> (num * 1024).toLong()
             else -> null
         }
-    }
-
-    private fun parseTargetBytes(input: String): Long? {
-        return parseBytes(input)
     }
 }

@@ -36,18 +36,27 @@ object RrfFusion {
             }
         }
 
+        val nonEmptyListCount = rankedLists.count { it.isNotEmpty() }.coerceAtLeast(1)
+        val theoreticalMaxRrf = nonEmptyListCount.toFloat() / (k + 1.0f)
+
         val sortedFileIds = rrfScores.entries
-            .sortedByDescending { it.value }
+            .sortedByDescending { entry ->
+                // Break exact RRF ties using highest individual engine score
+                entry.value + ((fileMap[entry.key]?.score ?: 0f) * 0.0005f)
+            }
             .take(limit)
 
-        val maxRrf = sortedFileIds.firstOrNull()?.value ?: 1f
-
+        var prevScore = 1.0f
         return sortedFileIds.mapNotNull { entry ->
             val baseResult = fileMap[entry.key] ?: return@mapNotNull null
-            val normalizedConfidence = (entry.value / maxRrf).coerceIn(0.1f, 1.0f)
+            val rrfNorm = (entry.value / theoreticalMaxRrf).coerceIn(0f, 1f)
+            val rawCalibrated = (0.50f * rrfNorm + 0.50f * baseResult.score.coerceIn(0f, 1f))
+                .coerceIn(0.10f, 0.99f)
+            val displayScore = minOf(rawCalibrated, prevScore)
+            prevScore = displayScore
 
             baseResult.copy(
-                score = normalizedConfidence,
+                score = displayScore,
                 source = SearchSource.HYBRID_RRF
             )
         }

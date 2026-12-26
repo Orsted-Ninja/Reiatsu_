@@ -110,15 +110,18 @@ class DuplicateDetector @Inject constructor(
         }
 
         val processedPairs = mutableSetOf<Pair<Long, Long>>()
+        val groupedFileIds = mutableSetOf<Long>()
         val duplicateGroups = mutableListOf<DuplicateGroup>()
 
         for (i in 0 until fileIds.size) {
             val fileIdA = fileIds[i]
+            if (fileIdA in groupedFileIds) continue
             val centroidA = centroids[fileIdA] ?: continue
             val chunksA = chunksByFile[fileIdA] ?: continue
 
             for (j in i + 1 until fileIds.size) {
                 val fileIdB = fileIds[j]
+                if (fileIdB in groupedFileIds) continue
                 val centroidB = centroids[fileIdB] ?: continue
                 val chunksB = chunksByFile[fileIdB] ?: continue
 
@@ -152,6 +155,7 @@ class DuplicateDetector @Inject constructor(
                     val fileB = fileMetadataDao.getById(fileIdB)?.toDomain() ?: continue
 
                     val sorted = sortCandidatesByKeepPriority(listOf(fileA, fileB))
+                    groupedFileIds.add(sorted[1].id)
                     duplicateGroups.add(
                         DuplicateGroup(
                             groupId = UUID.randomUUID().toString(),

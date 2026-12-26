@@ -2,17 +2,22 @@ package com.storagesense.app.ui.settings
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.storagesense.app.action.ActionEngine
 import com.storagesense.app.action.SafeFileOps
 import com.storagesense.app.ai.embedding.TextEmbeddingModel
 import com.storagesense.app.ai.llm.OnDeviceLlmEngine
+import com.storagesense.app.data.local.room.ActionLogDao
 import com.storagesense.app.domain.repository.FileRepository
 import com.storagesense.app.indexing.IndexProgress
 import com.storagesense.app.indexing.StorageIndexManager
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 import com.storagesense.app.indexing.FolderConfigManager
@@ -27,7 +32,9 @@ data class SettingsUiState(
     val isNeuralModelActive: Boolean = false,
     val onDeviceLlmName: String? = null,
     val isOnDeviceLlmReady: Boolean = false,
-    val llmModelStatus: String = "Awaiting Model",
+    val useGemmaLlm: Boolean = false,
+    val deviceRamGb: Float = 0f,
+    val llmModelStatus: String = "Lite Mode (~200 MB RAM)",
     val actionMessage: String? = null,
     val folders: List<IndexedFolder> = emptyList(),
     val suggestedFolders: List<String> = emptyList()
@@ -36,6 +43,8 @@ data class SettingsUiState(
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
     private val safeFileOps: SafeFileOps,
+    private val actionEngine: ActionEngine,
+    private val actionLogDao: ActionLogDao,
     private val storageIndexManager: StorageIndexManager,
     private val fileRepository: FileRepository,
     private val textEmbeddingModel: TextEmbeddingModel,
@@ -51,55 +60,123 @@ class SettingsViewModel @Inject constructor(
         refreshStats()
         viewModelScope.launch {
             folderConfigManager.folders.collect { list ->
-                _uiState.value = _uiState.value.copy(
-                    folders = list,
-                    suggestedFolders = folderConfigManager.getSuggestedFolders()
-                )
+                val suggested = withContext(Dispatchers.IO) { folderConfigManager.getSuggestedFolders() }
+                _uiState.update {
+                    it.copy(folders = list, suggestedFolders = suggested)
+                }
             }
         }
         viewModelScope.launch {
             textEmbeddingModel.loadModel()
-            val isReady = onDeviceLlmEngine.isModelAvailable()
-            val name = onDeviceLlmEngine.getDetectedModelName()
-            _uiState.value = _uiState.value.copy(
-                isNeuralModelActive = textEmbeddingModel.isNeuralOnnxActive,
-                isOnDeviceLlmReady = isReady,
-                onDeviceLlmName = name,
-                llmModelStatus = if (isReady) "Active: $name" else "Ready (Listening to /sdcard/StorageSense/models)"
-            )
+            val (isReady, name, gemmaEnabled, ramGb) = withContext(Dispatchers.IO) {
+                Quadruple(
+                    onDeviceLlmEngine.isModelAvailable(),
+                    onDeviceLlmEngine.getDetectedModelName(),
+                    onDeviceLlmEngine.isGemmaEnabledByUser(),
+                    onDeviceLlmEngine.getDeviceTotalRamGb()
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    isNeuralModelActive = textEmbeddingModel.isNeuralOnnxActive,
+                    isOnDeviceLlmReady = isReady,
+                    onDeviceLlmName = name,
+                    useGemmaLlm = gemmaEnabled,
+                    deviceRamGb = ramGb,
+                    llmModelStatus = formatLlmStatus(gemmaEnabled, isReady, name)
+                )
+            }
         }
         viewModelScope.launch {
             storageIndexManager.progress.collect { prog ->
-                _uiState.value = _uiState.value.copy(
-                    indexProgress = prog,
-                    totalFilesIndexed = if (prog.discoveredFiles > 0) prog.discoveredFiles else _uiState.value.totalFilesIndexed
+                _uiState.update { it.copy(indexProgress = prog) }
+                if (!prog.isRunning) {
+                    refreshStats()
+                }
+            }
+        }
+        viewModelScope.launch {
+            actionEngine.actionEvents.collect {
+                refreshStats()
+            }
+        }
+    }
+
+    private data class Quadruple<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+
+    fun refreshStats() {
+        viewModelScope.launch {
+            val stats = withContext(Dispatchers.IO) {
+                val (count, bytes) = safeFileOps.getTrashStats()
+                val totalFiles = fileRepository.getTotalIndexedCount()
+                val modelName = onDeviceLlmEngine.getDetectedModelName()
+                val isModelReady = onDeviceLlmEngine.isModelAvailable()
+                val gemmaEnabled = onDeviceLlmEngine.isGemmaEnabledByUser()
+                val ramGb = onDeviceLlmEngine.getDeviceTotalRamGb()
+                listOf(count, bytes, totalFiles, modelName, isModelReady, gemmaEnabled, ramGb)
+            }
+            val count = stats[0] as Int
+            val bytes = stats[1] as Long
+            val totalFiles = stats[2] as Int
+            val modelName = stats[3] as String?
+            val isModelReady = stats[4] as Boolean
+            val gemmaEnabled = stats[5] as Boolean
+            val ramGb = stats[6] as Float
+            _uiState.update {
+                it.copy(
+                    trashCount = count,
+                    trashSizeFormatted = formatBytes(bytes),
+                    totalFilesIndexed = totalFiles,
+                    onDeviceLlmName = modelName,
+                    isOnDeviceLlmReady = isModelReady,
+                    useGemmaLlm = gemmaEnabled,
+                    deviceRamGb = ramGb,
+                    llmModelStatus = formatLlmStatus(gemmaEnabled, isModelReady, modelName)
                 )
             }
         }
     }
 
-    fun refreshStats() {
+    fun toggleGemmaLlm(enabled: Boolean) {
         viewModelScope.launch {
-            val (count, bytes) = safeFileOps.getTrashStats()
-            val totalFiles = fileRepository.getTotalIndexedCount()
-            val modelName = onDeviceLlmEngine.getDetectedModelName()
-            val isModelReady = onDeviceLlmEngine.isModelAvailable()
-            _uiState.value = _uiState.value.copy(
-                trashCount = count,
-                trashSizeFormatted = formatBytes(bytes),
-                totalFilesIndexed = totalFiles,
-                onDeviceLlmName = modelName,
-                isOnDeviceLlmReady = isModelReady,
-                llmModelStatus = if (isModelReady) "Active: $modelName" else "Ready (Listening to /sdcard/StorageSense/models)"
-            )
+            val (modelName, isReady) = withContext(Dispatchers.IO) {
+                onDeviceLlmEngine.setGemmaEnabledByUser(enabled)
+                Pair(onDeviceLlmEngine.getDetectedModelName(), onDeviceLlmEngine.isModelAvailable())
+            }
+            _uiState.update {
+                it.copy(
+                    useGemmaLlm = enabled,
+                    onDeviceLlmName = modelName,
+                    isOnDeviceLlmReady = isReady,
+                    llmModelStatus = formatLlmStatus(enabled, isReady, modelName),
+                    actionMessage = if (enabled) {
+                        if (isReady) "Gemma LLM enabled (auto-unloads after 60s idle)" else "Gemma LLM enabled — copy weights to /sdcard/StorageSense/models/"
+                    } else {
+                        "Switched to Lite Neural Mode (~200 MB RAM, Gemma unloaded)"
+                    }
+                )
+            }
+        }
+    }
+
+    private fun formatLlmStatus(gemmaEnabled: Boolean, isModelReady: Boolean, name: String?): String {
+        return when {
+            !gemmaEnabled -> "Lite Mode Active (MiniLM MMR • Low RAM)"
+            isModelReady -> "Gemma Enabled: $name (60s idle unload)"
+            else -> "Gemma Enabled (No model in /sdcard/StorageSense/models)"
         }
     }
 
     fun emptyTrash() {
         viewModelScope.launch {
-            val deleted = safeFileOps.emptyTrash()
+            val deleted = withContext(Dispatchers.IO) {
+                val count = safeFileOps.emptyTrash()
+                actionLogDao.markAllTrashEmptied()
+                count
+            }
+            actionEngine.notifyMutated()
             refreshStats()
-            _uiState.value = _uiState.value.copy(actionMessage = "Trash cleared ($deleted files removed)")
+            _uiState.update { it.copy(actionMessage = "Trash cleared ($deleted files removed)") }
         }
     }
 
@@ -127,15 +204,17 @@ class SettingsViewModel @Inject constructor(
 
     fun addCustomFolder(path: String, customName: String = "") {
         viewModelScope.launch {
-            val result = folderConfigManager.addCustomFolder(path, customName)
+            val result = withContext(Dispatchers.IO) {
+                folderConfigManager.addCustomFolder(path, customName)
+            }
             if (result.isSuccess) {
                 val folder = result.getOrThrow()
-                _uiState.value = _uiState.value.copy(
-                    actionMessage = "Added ${folder.displayName}. Tap 'Re-scan Storage' to index."
-                )
+                _uiState.update {
+                    it.copy(actionMessage = "Added ${folder.displayName}. Tap 'Re-scan Storage' to index.")
+                }
             } else {
                 val msg = result.exceptionOrNull()?.message ?: "Failed to add folder"
-                _uiState.value = _uiState.value.copy(actionMessage = msg)
+                _uiState.update { it.copy(actionMessage = msg) }
             }
         }
     }

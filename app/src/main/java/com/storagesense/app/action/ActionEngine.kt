@@ -1,7 +1,11 @@
 package com.storagesense.app.action
 
 import com.storagesense.app.data.local.room.ActionLogDao
+import com.storagesense.app.data.local.room.DocumentChunkDao
+import com.storagesense.app.data.local.room.FaceClusterDao
 import com.storagesense.app.data.local.room.FileMetadataDao
+import com.storagesense.app.data.local.room.ImageIndexDao
+import com.storagesense.app.data.local.room.SearchDao
 import com.storagesense.app.data.local.room.entity.ActionLogEntity
 import com.storagesense.app.data.local.room.entity.FileMetadataEntity
 import com.storagesense.app.domain.model.ActionProposal
@@ -10,6 +14,10 @@ import com.storagesense.app.domain.model.ActionType
 import com.storagesense.app.domain.model.FileCategory
 import com.storagesense.app.domain.model.FileItem
 import com.storagesense.app.domain.repository.ActionRepository
+import com.storagesense.app.indexing.FileScanner
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import java.io.File
 import java.util.UUID
 import javax.inject.Inject
@@ -19,8 +27,20 @@ import javax.inject.Singleton
 class ActionEngine @Inject constructor(
     private val safeFileOps: SafeFileOps,
     private val actionLogDao: ActionLogDao,
-    private val fileMetadataDao: FileMetadataDao
+    private val fileMetadataDao: FileMetadataDao,
+    private val searchDao: SearchDao,
+    private val chunkDao: DocumentChunkDao,
+    private val imageIndexDao: ImageIndexDao,
+    private val faceClusterDao: FaceClusterDao,
+    private val fileScanner: FileScanner
 ) : ActionRepository {
+
+    private val _actionEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
+    val actionEvents: SharedFlow<Unit> = _actionEvents.asSharedFlow()
+
+    fun notifyMutated() {
+        _actionEvents.tryEmit(Unit)
+    }
 
     fun proposeTrash(files: List<FileItem>, reason: String = "Move to Trash"): ActionProposal {
         return ActionProposal(
@@ -52,7 +72,6 @@ class ActionEngine @Inject constructor(
                         count++
                         reclaimed += file.sizeBytes
 
-                        // Log action for undo
                         actionLogDao.insertLog(
                             ActionLogEntity(
                                 actionId = proposal.actionId,
@@ -62,19 +81,20 @@ class ActionEngine @Inject constructor(
                                 fileSize = file.sizeBytes
                             )
                         )
-
-                        // Update or delete metadata record
-                        fileMetadataDao.deleteByPath(file.path)
+                        removeMetadataAndIndices(file.path, file.id)
                     }
                 }
             }
             ActionType.PERMANENT_DELETE -> {
                 for (file in proposal.targetFiles) {
+                    val existed = File(file.path).exists()
                     val deleted = safeFileOps.permanentlyDelete(file.path)
                     if (deleted) {
-                        count++
-                        reclaimed += file.sizeBytes
-                        fileMetadataDao.deleteByPath(file.path)
+                        if (existed) {
+                            count++
+                            reclaimed += file.sizeBytes
+                        }
+                        removeMetadataAndIndices(file.path, file.id)
                     }
                 }
             }
@@ -90,14 +110,27 @@ class ActionEngine @Inject constructor(
             }
         }
 
+        if (count > 0) notifyMutated()
+
         return ActionResult(
             actionId = proposal.actionId,
             success = count > 0,
             affectedFilesCount = count,
             reclaimedBytes = reclaimed,
             message = "Successfully processed $count files (${formatBytes(reclaimed)})",
-            undoAvailable = proposal.actionType == ActionType.MOVE_TO_TRASH
+            undoAvailable = proposal.actionType == ActionType.MOVE_TO_TRASH && count > 0
         )
+    }
+
+    private suspend fun removeMetadataAndIndices(path: String, hintFileId: Long) {
+        val existingId = fileMetadataDao.getByPath(path)?.id ?: hintFileId
+        fileMetadataDao.deleteByPath(path)
+        faceClusterDao.deleteByPath(path)
+        if (existingId != 0L) {
+            searchDao.removeIndicesForFile(existingId)
+            chunkDao.deleteForFile(existingId)
+            imageIndexDao.deleteForFile(existingId)
+        }
     }
 
     override suspend fun undoLastAction(): ActionResult? {
@@ -116,8 +149,8 @@ class ActionEngine @Inject constructor(
 
                 val restoredFile = File(log.originalPath)
                 if (restoredFile.exists()) {
-                    val ext = restoredFile.extension
-                    fileMetadataDao.insertOrUpdate(
+                    val ext = restoredFile.extension.lowercase()
+                    val insertedId = fileMetadataDao.insertOrUpdate(
                         FileMetadataEntity(
                             path = restoredFile.absolutePath,
                             name = restoredFile.name,
@@ -126,15 +159,22 @@ class ActionEngine @Inject constructor(
                             lastModifiedEpochMs = restoredFile.lastModified(),
                             sha256Hash = null,
                             category = FileCategory.fromExtension(ext).name,
-                            isImportant = false,
+                            isImportant = fileScanner.isImportantFile(restoredFile.name, restoredFile.absolutePath),
                             indexedEpochMs = System.currentTimeMillis()
                         )
                     )
+                    val realId = fileMetadataDao.getByPath(restoredFile.absolutePath)?.id ?: insertedId
+                    if (realId != 0L) {
+                        searchDao.batchIndexFilenames(listOf(realId to restoredFile.name))
+                    }
                 }
             }
         }
 
-        actionLogDao.markActionUndone(lastLog.actionId)
+        if (restoredCount > 0) {
+            actionLogDao.markActionUndone(lastLog.actionId)
+            notifyMutated()
+        }
 
         return ActionResult(
             actionId = lastLog.actionId,
@@ -144,6 +184,15 @@ class ActionEngine @Inject constructor(
             message = "Undone! Restored $restoredCount file(s) (${formatBytes(restoredBytes)})",
             undoAvailable = false
         )
+    }
+
+    suspend fun purgeExpiredTrashIfNeeded(): Int {
+        val removedPaths = safeFileOps.purgeExpiredTrash()
+        for (path in removedPaths) {
+            actionLogDao.deleteByTrashPath(path)
+        }
+        if (removedPaths.isNotEmpty()) notifyMutated()
+        return removedPaths.size
     }
 
     override suspend fun getRecentActions(limit: Int): List<ActionProposal> {

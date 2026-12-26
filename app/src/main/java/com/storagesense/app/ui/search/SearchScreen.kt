@@ -1,9 +1,11 @@
 package com.storagesense.app.ui.search
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,9 +26,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.Audiotrack
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Description
@@ -78,9 +85,11 @@ import com.storagesense.app.domain.model.FileCategory
 import com.storagesense.app.domain.model.FileItem
 import com.storagesense.app.domain.model.SearchResult
 import com.storagesense.app.domain.model.SearchSource
+import com.storagesense.app.ui.chat.ActionApprovalSheet
 import com.storagesense.app.ui.components.EmptyStateView
 import com.storagesense.app.ui.components.FileDetailSheet
 import com.storagesense.app.ui.components.VoiceQueryDialog
+import com.storagesense.app.ui.util.FileActionHelper
 import com.storagesense.app.ui.viewer.UniversalFileViewer
 import com.storagesense.app.ui.theme.SensePrimary
 import com.storagesense.app.ui.theme.StorageArchive
@@ -102,10 +111,14 @@ fun SearchScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
+    val context = LocalContext.current
 
     var selectedFileForDetail by remember { mutableStateOf<FileItem?>(null) }
     var previewingFile by remember { mutableStateOf<FileItem?>(null) }
     var showVoiceDialog by remember { mutableStateOf(false) }
+
+    val selectedCount = uiState.selectedPaths.size
+    val isSelectionMode = selectedCount > 0
 
     LaunchedEffect(uiState.actionResultMessage) {
         uiState.actionResultMessage?.let { msg ->
@@ -250,6 +263,13 @@ fun SearchScreen(
                         selected = uiState.activeFilter == SearchFilter.ALL,
                         onClick = { viewModel.onFilterSelect(SearchFilter.ALL) },
                         label = { Text("All") }
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = uiState.activeFilter == SearchFilter.PINNED,
+                        onClick = { viewModel.onFilterSelect(SearchFilter.PINNED) },
+                        label = { Text("Pinned") }
                     )
                 }
                 item {
@@ -416,11 +436,56 @@ fun SearchScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     contentPadding = PaddingValues(vertical = 8.dp)
                 ) {
-                    items(uiState.results) { res ->
+                    items(uiState.results, key = { it.file.path }) { res ->
+                        val isSelected = res.file.path in uiState.selectedPaths
                         SearchResultItemCard(
                             result = res,
-                            onClick = { selectedFileForDetail = res.file }
+                            isSelected = isSelected,
+                            onClick = {
+                                if (isSelectionMode) {
+                                    viewModel.toggleSelection(res.file.path)
+                                } else {
+                                    viewModel.prepareDetailForFile(res.file)
+                                    selectedFileForDetail = res.file
+                                }
+                            },
+                            onLongClick = { viewModel.toggleSelection(res.file.path) }
                         )
+                    }
+                }
+            }
+
+            // Multi-select batch action bar
+            AnimatedVisibility(visible = isSelectionMode) {
+                val selectedFiles = remember(uiState.results, uiState.selectedPaths) {
+                    uiState.results.map { it.file }.filter { it.path in uiState.selectedPaths }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(com.storagesense.app.ui.theme.VaultSurfaceContainerHigh)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "$selectedCount selected",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        color = SensePrimary
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        IconButton(onClick = { viewModel.selectAllResults() }) {
+                            Icon(Icons.Default.SelectAll, contentDescription = "Select all")
+                        }
+                        IconButton(onClick = { FileActionHelper.shareFiles(context, selectedFiles) }) {
+                            Icon(Icons.Default.Share, contentDescription = "Share selected")
+                        }
+                        IconButton(onClick = { viewModel.requestTrashSelected() }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Trash selected", tint = com.storagesense.app.ui.theme.DangerRed)
+                        }
+                        IconButton(onClick = { viewModel.clearSelection() }) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear selection")
+                        }
                     }
                 }
             }
@@ -437,10 +502,11 @@ fun SearchScreen(
         )
     }
 
-    // File Detail Inspection Bottom Sheet
-    selectedFileForDetail?.let { file ->
+    // File Detail Inspection Bottom Sheet (live synced with pin/OCR state)
+    selectedFileForDetail?.let { baseFile ->
+        val liveFile = uiState.results.firstOrNull { it.file.path == baseFile.path }?.file ?: baseFile
         FileDetailSheet(
-            file = file,
+            file = liveFile,
             onDismiss = { selectedFileForDetail = null },
             onDeleteRequest = { f ->
                 viewModel.deleteFile(f)
@@ -448,7 +514,24 @@ fun SearchScreen(
             onViewInApp = { f ->
                 selectedFileForDetail = null
                 previewingFile = f
+            },
+            onTogglePin = { f ->
+                viewModel.togglePin(f)
+                selectedFileForDetail = f.copy(isImportant = !f.isImportant)
+            },
+            extractedText = uiState.detailText,
+            isExtractingText = uiState.isExtractingText,
+            onExtractTextRequest = { f ->
+                viewModel.extractDetailText(f)
             }
+        )
+    }
+
+    uiState.pendingActionProposal?.let { proposal ->
+        ActionApprovalSheet(
+            proposal = proposal,
+            onConfirm = { approved -> viewModel.confirmPendingAction(approved) },
+            onDismiss = { viewModel.dismissPendingAction() }
         )
     }
 
@@ -456,7 +539,11 @@ fun SearchScreen(
     previewingFile?.let { file ->
         UniversalFileViewer(
             file = file,
-            onDismiss = { previewingFile = null }
+            onDismiss = { previewingFile = null },
+            onDelete = { target ->
+                previewingFile = null
+                viewModel.deleteFile(target)
+            }
         )
     }
 }
@@ -481,10 +568,13 @@ fun SortPill(
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SearchResultItemCard(
     result: SearchResult,
-    onClick: () -> Unit
+    isSelected: Boolean = false,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit = {}
 ) {
     val file = result.file
     val isImage = file.category == FileCategory.IMAGE_PHOTO ||
@@ -514,10 +604,15 @@ fun SearchResultItemCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick),
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        colors = CardDefaults.cardColors(
+            containerColor = if (isSelected) SensePrimary.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surface
+        ),
+        border = androidx.compose.foundation.BorderStroke(
+            width = if (isSelected) 1.5.dp else 1.dp,
+            color = if (isSelected) SensePrimary else MaterialTheme.colorScheme.outlineVariant
+        )
     ) {
         Row(
             modifier = Modifier
@@ -577,6 +672,24 @@ fun SearchResultItemCard(
                         modifier = Modifier.weight(1f)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
+                    if (file.isImportant) {
+                        Icon(
+                            imageVector = Icons.Default.Bookmark,
+                            contentDescription = "Pinned",
+                            tint = SensePrimary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
+                    if (isSelected) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = "Selected",
+                            tint = SensePrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
                     Text(
                         text = file.formattedSize,
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),

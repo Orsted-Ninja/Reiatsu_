@@ -1,11 +1,14 @@
 package com.storagesense.app.ui
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
+import androidx.core.content.ContextCompat
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -71,7 +74,13 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         checkStoragePermission()
-        requestMediaPermissions()
+        if (!hasMediaPermissions()) {
+            requestMediaPermissions()
+        }
+        lastScanTriggerMs = System.currentTimeMillis()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()) {
+            chatViewModel.triggerScan()
+        }
 
         setContent {
             StorageSenseTheme {
@@ -82,6 +91,20 @@ class MainActivity : ComponentActivity() {
                     searchViewModel = searchViewModel
                 )
             }
+        }
+    }
+
+    private fun hasMediaPermissions(): Boolean {
+        val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf(
+                android.Manifest.permission.READ_MEDIA_IMAGES,
+                android.Manifest.permission.READ_MEDIA_VIDEO
+            )
+        } else {
+            arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        return perms.all {
+            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
         }
     }
 
@@ -207,6 +230,7 @@ fun MainAppContent(
             }
         }
     ) { innerPadding ->
+        val stateHolder = rememberSaveableStateHolder()
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -217,11 +241,13 @@ fun MainAppContent(
                 animationSpec = tween(durationMillis = 200),
                 label = "ScreenTransition"
             ) { screen ->
-                when (screen) {
-                    is Screen.Chat -> ChatScreen(viewModel = chatViewModel)
-                    is Screen.View -> ViewScreen(viewModel = viewViewModel)
-                    is Screen.Images -> com.storagesense.app.ui.images.ImagesScreen(viewModel = imagesViewModel)
-                    is Screen.Search -> SearchScreen(viewModel = searchViewModel)
+                stateHolder.SaveableStateProvider(key = screen.route) {
+                    when (screen) {
+                        is Screen.Chat -> ChatScreen(viewModel = chatViewModel)
+                        is Screen.View -> ViewScreen(viewModel = viewViewModel)
+                        is Screen.Images -> com.storagesense.app.ui.images.ImagesScreen(viewModel = imagesViewModel)
+                        is Screen.Search -> SearchScreen(viewModel = searchViewModel)
+                    }
                 }
             }
         }

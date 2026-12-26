@@ -286,6 +286,40 @@ fun ViewScreen(
                     )
                 }
 
+                // 4b. SECTION: Top Heavy Folders
+                if (uiState.topFolders.isNotEmpty()) {
+                    item(span = { GridItemSpan(2) }) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 20.dp, bottom = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Top Folders",
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 17.sp
+                                ),
+                                color = VaultOnSurface
+                            )
+                            Text(
+                                text = "LARGEST DIRECTORIES",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = VaultOutline
+                            )
+                        }
+                    }
+
+                    items(uiState.topFolders, key = { it.folderPath }) { folder ->
+                        TopFolderCard(
+                            folder = folder,
+                            onClick = { viewModel.openFolderDrillDown(folder) }
+                        )
+                    }
+                }
+
                 // 5. SECTION: Active Repositories
                 item(span = { GridItemSpan(2) }) {
                     Row(
@@ -355,7 +389,10 @@ fun ViewScreen(
                 uiState.activeDrillDownTitle?.contains("Deleted", ignoreCase = true) == true
 
         ModalBottomSheet(
-            onDismissRequest = { viewModel.closeDrillDown() },
+            onDismissRequest = {
+                activeRepositoryFilter = null
+                viewModel.closeDrillDown()
+            },
             containerColor = VaultBackground,
             dragHandle = { BottomSheetDefaults.DragHandle(color = VaultOutlineVariant) },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -395,15 +432,18 @@ fun ViewScreen(
                             }
                             Spacer(modifier = Modifier.width(12.dp))
                             Column {
+                                val selectedFaces = uiState.faceClusters[uiState.selectedPersonClusterId].orEmpty()
+                                val personHeading = selectedFaces.firstOrNull { !it.personName.isNullOrBlank() }?.personName
+                                    ?: "Person ${uiState.selectedPersonClusterId}"
                                 Text(
-                                    text = "Person ${uiState.selectedPersonClusterId}",
+                                    text = personHeading,
                                     style = MaterialTheme.typography.titleMedium.copy(
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 18.sp
                                     ),
                                     color = VaultOnSurface
                                 )
-                                val pCount = uiState.faceClusters[uiState.selectedPersonClusterId]?.size ?: 0
+                                val pCount = selectedFaces.map { it.imagePath }.distinct().size
                                 Text(
                                     text = "$pCount photos",
                                     style = MaterialTheme.typography.labelSmall,
@@ -455,9 +495,9 @@ fun ViewScreen(
                     }
                 }
 
-                // If viewing Images, show classification chips: All, People, Text, Vehicles, Screenshots
+                // If viewing Images, show horizontally scrollable classification chips
                 if (isImages && uiState.selectedPersonClusterId == null) {
-                    Row(
+                    androidx.compose.foundation.lazy.LazyRow(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 4.dp),
@@ -470,7 +510,8 @@ fun ViewScreen(
                             Pair(ImageClassification.VEHICLES, "Vehicles"),
                             Pair(ImageClassification.SCREENSHOTS, "Screenshots")
                         )
-                        for ((cls, label) in classifications) {
+                        items(classifications.size) { index ->
+                            val (cls, label) = classifications[index]
                             val isSelected = uiState.activeImageClassification == cls
                             FilterChip(
                                 selected = isSelected,
@@ -513,33 +554,36 @@ fun ViewScreen(
                                 modifier = Modifier.fillMaxWidth().weight(1f),
                                 contentPadding = PaddingValues(top = 8.dp, bottom = 28.dp)
                             ) {
-                                items(faces) { face ->
-                                    val f = java.io.File(face.imagePath)
+                                items(faces, key = { it.id }) { face ->
+                                    val f = remember(face.imagePath) { java.io.File(face.imagePath) }
                                     Card(
                                         shape = RoundedCornerShape(8.dp),
                                         colors = CardDefaults.cardColors(containerColor = VaultSurfaceContainerLow),
                                         modifier = Modifier
                                             .aspectRatio(1f)
                                             .clickable {
-                                                if (f.exists()) {
-                                                    val fileItem = FileItem(
-                                                        id = f.hashCode().toLong(),
-                                                        path = f.absolutePath,
-                                                        name = f.name,
-                                                        extension = f.extension,
-                                                        sizeBytes = f.length(),
-                                                        lastModifiedEpochMs = f.lastModified(),
-                                                        sha256Hash = "",
-                                                        category = FileCategory.IMAGE_PHOTO,
-                                                        isImportant = false
-                                                    )
-                                                    previewingFile = fileItem
-                                                    viewModel.recordFileOpened(fileItem)
-                                                }
+                                                val fileItem = FileItem(
+                                                    id = 0L,
+                                                    path = f.absolutePath,
+                                                    name = f.name,
+                                                    extension = f.extension.lowercase(),
+                                                    sizeBytes = if (f.exists()) f.length() else 0L,
+                                                    lastModifiedEpochMs = if (f.exists()) f.lastModified() else 0L,
+                                                    sha256Hash = "",
+                                                    category = FileCategory.IMAGE_PHOTO,
+                                                    isImportant = false
+                                                )
+                                                previewingFile = fileItem
+                                                viewModel.recordFileOpened(fileItem)
                                             }
                                     ) {
-                                        androidx.compose.foundation.Image(
-                                            painter = rememberAsyncImagePainter(f),
+                                        coil.compose.AsyncImage(
+                                            model = coil.request.ImageRequest.Builder(LocalContext.current)
+                                                .data(f)
+                                                .size(260)
+                                                .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
+                                                .crossfade(true)
+                                                .build(),
                                             contentDescription = null,
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier.fillMaxSize()
@@ -631,7 +675,9 @@ fun ViewScreen(
                             ) {
                                 items(uiState.faceClusters.keys.toList().sorted()) { clusterId ->
                                     val faces = uiState.faceClusters[clusterId] ?: emptyList()
-                                    val coverPath = faces.firstOrNull()?.imagePath
+                                    val coverPath = faces.firstNotNullOfOrNull { it.thumbnailPath } ?: faces.firstOrNull()?.imagePath
+                                    val personTitle = faces.firstOrNull { !it.personName.isNullOrBlank() }?.personName ?: "Person $clusterId"
+                                    val photoCount = faces.map { it.imagePath }.distinct().size
                                     Card(
                                         shape = RoundedCornerShape(12.dp),
                                         colors = CardDefaults.cardColors(containerColor = VaultSurfaceContainerLow),
@@ -668,14 +714,14 @@ fun ViewScreen(
                                             }
                                             Spacer(modifier = Modifier.height(6.dp))
                                             Text(
-                                                text = "Person $clusterId",
+                                                text = personTitle,
                                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                                 color = VaultOnSurface,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                             Text(
-                                                text = "${faces.size} photos",
+                                                text = "$photoCount photos",
                                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                                 color = VaultOutline
                                             )
@@ -804,9 +850,17 @@ fun ViewScreen(
 
     // In-App Universal File & Media Viewer
     previewingFile?.let { file ->
+        val isPreviewInTrash = uiState.activeDrillDownTitle?.contains("Trash", ignoreCase = true) == true ||
+            uiState.activeDrillDownTitle?.contains("Deleted", ignoreCase = true) == true
         UniversalFileViewer(
             file = file,
-            onDismiss = { previewingFile = null }
+            onDismiss = { previewingFile = null },
+            onDelete = if (!isPreviewInTrash) {
+                { target ->
+                    previewingFile = null
+                    viewModel.deleteFile(target)
+                }
+            } else null
         )
     }
 }
@@ -866,7 +920,8 @@ fun OsCategoryCard(
                 text = title,
                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                 color = VaultOnSurface,
-                maxLines = 1,
+                minLines = 2,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
 
@@ -1136,12 +1191,15 @@ fun VaultTopBar(
 fun SegmentedMetricGlassPill(
     segments: List<StorageSegment>
 ) {
-    val mediaSize = segments.filter { it.name.contains("Photo", true) || it.name.contains("Image", true) || it.name.contains("Video", true) }
-        .sumOf { it.sizeBytes }
-    val docSize = segments.filter { it.name.contains("Doc", true) || it.name.contains("Archive", true) || it.name.contains("APK", true) }
-        .sumOf { it.sizeBytes }
-    val systemSize = segments.filter { it.name.contains("System", true) || it.name.contains("Other", true) || it.name.contains("App", true) }
-        .sumOf { it.sizeBytes }
+    val mediaSize = segments.filter {
+        it.name.contains("Photo", true) || it.name.contains("Image", true) ||
+            it.name.contains("Video", true) || it.name.contains("Audio", true)
+    }.sumOf { it.sizeBytes }
+    val docSize = segments.filter { it.name.contains("Doc", true) }.sumOf { it.sizeBytes }
+    val systemSize = segments.filter {
+        it.name.contains("System", true) || it.name.contains("Other", true) ||
+            it.name.contains("App", true) || it.name.contains("Archive", true) || it.name.contains("APK", true)
+    }.sumOf { it.sizeBytes }
 
     val mediaFormatted = String.format(Locale.US, "%.1f GB", mediaSize / (1024.0 * 1024.0 * 1024.0))
     val docFormatted = String.format(Locale.US, "%.1f GB", docSize / (1024.0 * 1024.0 * 1024.0))
@@ -1254,7 +1312,8 @@ fun VaultRepositoryCard(
                 text = repo.title,
                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                 color = VaultOnSurface,
-                maxLines = 1,
+                minLines = 2,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
 
@@ -1262,6 +1321,56 @@ fun VaultRepositoryCard(
 
             Text(
                 text = repo.formattedSize,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                color = VaultPrimary
+            )
+        }
+    }
+}
+
+@Composable
+fun TopFolderCard(
+    folder: FolderSummary,
+    onClick: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = VaultSurfaceContainer.copy(alpha = 0.85f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, VaultOutlineVariant.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Folder,
+                    contentDescription = null,
+                    tint = VaultPrimary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = "${folder.count} files",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = VaultOutline
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = folder.displayName,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = VaultOnSurface,
+                minLines = 2,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = folder.formattedSize,
                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                 color = VaultPrimary
             )

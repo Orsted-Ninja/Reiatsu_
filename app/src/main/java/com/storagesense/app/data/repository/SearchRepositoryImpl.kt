@@ -74,6 +74,15 @@ class SearchRepositoryImpl @Inject constructor(
         )
     }
 
+    override suspend fun getStoredTextForFile(fileId: Long): String? {
+        if (fileId <= 0L) return null
+        val imageOcr = imageIndexDao.getByFileId(fileId)?.ocrText?.trim()
+        if (!imageOcr.isNullOrBlank()) return imageOcr
+        val chunks = chunkDao.getChunksForFile(fileId)
+        val joined = chunks.joinToString("\n\n") { it.text }.trim()
+        return joined.takeIf { it.isNotBlank() }
+    }
+
     override suspend fun removeIndicesForFile(fileId: Long) {
         searchDao.removeIndicesForFile(fileId)
         chunkDao.deleteForFile(fileId)

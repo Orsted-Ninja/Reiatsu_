@@ -1,10 +1,13 @@
 package com.storagesense.app.data.extractor
 
 import android.util.Xml
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.xmlpull.v1.XmlPullParser
+import java.io.BufferedInputStream
 import java.io.File
-import java.io.FileInputStream
 import java.io.InputStream
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
 class DocxExtractor : DocumentExtractor {
@@ -13,48 +16,81 @@ class DocxExtractor : DocumentExtractor {
         return extension.equals("docx", ignoreCase = true)
     }
 
-    override suspend fun extractText(file: File): ExtractionResult {
-        return try {
-            FileInputStream(file).use { fis ->
-                extractFromStream(fis)
+    override suspend fun extractText(file: File): ExtractionResult = withContext(Dispatchers.IO) {
+        try {
+            ZipFile(file).use { zip ->
+                val docEntry = zip.getEntry("word/document.xml")
+                    ?: return@withContext ExtractionResult(fullText = "")
+                val text = BufferedInputStream(zip.getInputStream(docEntry), 16_384).use { stream ->
+                    parseDocumentXml(stream)
+                }
+                ExtractionResult(
+                    fullText = text,
+                    pages = listOf(ExtractedPage(1, text)),
+                    needsOcrFallback = false
+                )
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             ExtractionResult(fullText = "")
         }
     }
 
     fun extractFromStream(inputStream: InputStream): ExtractionResult {
-        val sb = StringBuilder()
-        ZipInputStream(inputStream).use { zip ->
+        var text = ""
+        ZipInputStream(BufferedInputStream(inputStream, 16_384)).use { zip ->
             var entry = zip.nextEntry
             while (entry != null) {
                 if (entry.name == "word/document.xml") {
-                    val parser = Xml.newPullParser()
-                    parser.setInput(zip, "UTF-8")
-                    var eventType = parser.eventType
-
-                    while (eventType != XmlPullParser.END_DOCUMENT) {
-                        if (eventType == XmlPullParser.START_TAG) {
-                            val name = parser.name
-                            if (name == "t" || name.endsWith(":t")) {
-                                sb.append(parser.nextText()).append(" ")
-                            } else if (name == "p" || name.endsWith(":p")) {
-                                sb.append("\n")
-                            }
-                        }
-                        eventType = parser.next()
-                    }
+                    text = parseDocumentXml(zip)
                     break
                 }
                 entry = zip.nextEntry
             }
         }
-
-        val text = sb.toString().trim()
         return ExtractionResult(
             fullText = text,
             pages = listOf(ExtractedPage(1, text)),
             needsOcrFallback = false
         )
+    }
+
+    private fun parseDocumentXml(stream: InputStream): String {
+        val sb = StringBuilder()
+        val parser = Xml.newPullParser().apply {
+            try {
+                setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+            } catch (_: Exception) {}
+        }
+        parser.setInput(stream, "UTF-8")
+        var inTextTag = false
+        var eventType = parser.eventType
+
+        while (eventType != XmlPullParser.END_DOCUMENT) {
+            when (eventType) {
+                XmlPullParser.START_TAG -> {
+                    val name = parser.name
+                    if (name == "t" || name.endsWith(":t")) {
+                        inTextTag = true
+                    } else if (name == "p" || name.endsWith(":p")) {
+                        if (sb.isNotEmpty()) sb.append('\n')
+                    }
+                }
+                XmlPullParser.TEXT -> {
+                    if (inTextTag) {
+                        val txt = parser.text
+                        if (!txt.isNullOrEmpty()) sb.append(txt)
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    val name = parser.name
+                    if (name == "t" || name.endsWith(":t")) {
+                        inTextTag = false
+                        sb.append(' ')
+                    }
+                }
+            }
+            eventType = parser.next()
+        }
+        return sb.toString().trim()
     }
 }

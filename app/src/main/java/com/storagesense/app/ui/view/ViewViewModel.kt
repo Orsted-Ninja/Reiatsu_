@@ -34,18 +34,29 @@ import com.storagesense.app.ui.theme.StorageScreenshot
 import com.storagesense.app.ui.theme.StorageVideo
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import com.storagesense.app.data.local.room.SearchDao
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import com.storagesense.app.ai.face.FaceClusterEntity
+import com.storagesense.app.ai.face.FaceClusterHelper
 import com.storagesense.app.ai.face.FaceClusterer
 import com.storagesense.app.ai.face.FaceDetectionEngine
+import com.storagesense.app.ai.vision.ImageCategoryClassifier
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.atomic.AtomicInteger
 import com.storagesense.app.data.local.room.FaceClusterDao
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -181,6 +192,16 @@ data class ReclaimableCategory(
         get() = formatBytesHelper(bytes)
 }
 
+data class FolderSummary(
+    val folderPath: String,
+    val displayName: String,
+    val count: Int,
+    val totalBytes: Long
+) {
+    val formattedSize: String
+        get() = formatBytesHelper(totalBytes)
+}
+
 data class ViewUiState(
     val mediaItems: List<MediaItem> = emptyList(),
     val spotlightMemories: List<SpotlightMemory> = emptyList(),
@@ -194,6 +215,7 @@ data class ViewUiState(
     val insights: List<StorageInsight> = emptyList(),
     val categories: List<CategoryCardData> = emptyList(),
     val collections: List<CollectionCardData> = emptyList(),
+    val topFolders: List<FolderSummary> = emptyList(),
     val isGridView: Boolean = true,
     val isScanning: Boolean = false,
     val activeDrillDownTitle: String? = null,
@@ -223,6 +245,7 @@ class ViewViewModel @Inject constructor(
     private val actionLogDao: ActionLogDao,
     private val recentFilesHelper: RecentFilesHelper,
     private val faceClusterDao: FaceClusterDao,
+    private val searchDao: SearchDao,
     private val faceDetectionEngine: FaceDetectionEngine,
     private val faceClusterer: FaceClusterer
 ) : ViewModel() {
@@ -235,10 +258,15 @@ class ViewViewModel @Inject constructor(
 
         viewModelScope.launch {
             storageIndexManager.progress.collect { prog ->
-                _uiState.value = _uiState.value.copy(isScanning = prog.isRunning)
-                if (!prog.isRunning) {
+                _uiState.update { it.copy(isScanning = prog.isRunning) }
+                if (!prog.isRunning && prog.phase == com.storagesense.app.indexing.ScanPhase.COMPLETED) {
                     loadData()
                 }
+            }
+        }
+        viewModelScope.launch {
+            actionEngine.actionEvents.collect {
+                loadData()
             }
         }
     }
@@ -248,7 +276,9 @@ class ViewViewModel @Inject constructor(
 
     fun loadData() {
         loadDataJob?.cancel()
+        dupScanJob?.cancel()
         loadDataJob = viewModelScope.launch {
+            withContext(Dispatchers.IO) { actionEngine.purgeExpiredTrashIfNeeded() }
             val dbFiles = withContext(Dispatchers.IO) { fileRepository.getAllFiles() }
             withContext(Dispatchers.Default) {
                 processFiles(dbFiles)
@@ -259,22 +289,25 @@ class ViewViewModel @Inject constructor(
             }
             val memories = buildSpotlightMemories(media)
 
-            val clusterIds = withContext(Dispatchers.IO) { faceClusterDao.getAllPersonClusterIds() }
-            val clusterMap = mutableMapOf<Int, List<FaceClusterEntity>>()
-            withContext(Dispatchers.IO) {
+            val clusterMap = withContext(Dispatchers.IO) {
+                val clusterIds = faceClusterDao.getAllPersonClusterIds()
+                val map = mutableMapOf<Int, List<FaceClusterEntity>>()
                 for (id in clusterIds) {
                     val faces = faceClusterDao.getFacesForPerson(id)
                     if (faces.isNotEmpty()) {
-                        clusterMap[id] = faces
+                        map[id] = faces
                     }
                 }
+                map
             }
 
-            _uiState.value = _uiState.value.copy(
-                mediaItems = media,
-                spotlightMemories = memories,
-                faceClusters = clusterMap
-            )
+            _uiState.update {
+                it.copy(
+                    mediaItems = media,
+                    spotlightMemories = memories,
+                    faceClusters = clusterMap
+                )
+            }
         }
     }
 
@@ -369,40 +402,32 @@ class ViewViewModel @Inject constructor(
         val filtered = when (_uiState.value.activeImageClassification) {
             ImageClassification.ALL -> allPhotos
             ImageClassification.PEOPLE -> allPhotos
-            ImageClassification.TEXT -> allPhotos.filter { isTextImage(it) }
-            ImageClassification.VEHICLES -> allPhotos.filter { isVehicleImage(it) }
-            ImageClassification.SCREENSHOTS -> allPhotos.filter {
-                it.category == FileCategory.IMAGE_SCREENSHOT ||
-                        it.path.contains("screenshot", ignoreCase = true) ||
-                        it.name.contains("screenshot", ignoreCase = true)
-            }
+            ImageClassification.TEXT -> allPhotos.filter { com.storagesense.app.ai.vision.ImageCategoryClassifier.matchesCategory(it, "Text") }
+            ImageClassification.VEHICLES -> allPhotos.filter { com.storagesense.app.ai.vision.ImageCategoryClassifier.matchesCategory(it, "Vehicle") }
+            ImageClassification.SCREENSHOTS -> allPhotos.filter { com.storagesense.app.ai.vision.ImageCategoryClassifier.isScreenshot(it) }
         }
         _uiState.value = _uiState.value.copy(
             activeDrillDownFiles = sortFiles(filtered, _uiState.value.currentSortOption)
         )
     }
 
-    private fun isTextImage(file: FileItem): Boolean {
-        val nameLower = file.name.lowercase(Locale.ROOT)
-        val pathLower = file.path.lowercase(Locale.ROOT)
-        val textKeywords = listOf(
-            "receipt", "invoice", "bill", "statement", "doc", "scan", "note", "text",
-            "page", "paper", "card", "aadhar", "aadhaar", "pan", "form", "sheet",
-            "book", "menu", "slide", "code", "table", "cert", "pass", "id_"
-        )
-        return textKeywords.any { nameLower.contains(it) || pathLower.contains(it) }
-    }
-
-    private fun isVehicleImage(file: FileItem): Boolean {
-        val nameLower = file.name.lowercase(Locale.ROOT)
-        val pathLower = file.path.lowercase(Locale.ROOT)
-        val vehicleKeywords = listOf(
-            "car", "bike", "auto", "vehicle", "bmw", "audi", "mercedes", "honda",
-            "toyota", "hyundai", "tata", "mahindra", "suzuki", "yamaha", "ktm",
-            "bullet", "motor", "truck", "bus", "scooter", "drive", "ride", "traffic",
-            "road", "transport", "engine", "wheel", "garage"
-        )
-        return vehicleKeywords.any { nameLower.contains(it) || pathLower.contains(it) }
+    fun openFolderDrillDown(folder: FolderSummary) {
+        viewModelScope.launch {
+            val allFiles = withContext(Dispatchers.IO) { fileRepository.getAllFiles() }
+            val filtered = allFiles.filter {
+                it.path.replace('\\', '/').substringBeforeLast('/', "") == folder.folderPath
+            }
+            rawCategoryFiles = filtered
+            _uiState.update {
+                it.copy(
+                    activeDrillDownTitle = folder.displayName,
+                    activeImageClassification = ImageClassification.ALL,
+                    showPeopleFolder = false,
+                    selectedPersonClusterId = null,
+                    activeDrillDownFiles = sortFiles(filtered, it.currentSortOption)
+                )
+            }
+        }
     }
 
     fun openCategoryDrillDown(category: ViewCategoryType) {
@@ -497,7 +522,7 @@ class ViewViewModel @Inject constructor(
                     val halfYearAgo = now - (180L * 24L * 60L * 60L * 1000L)
                     allFiles.filter { it.lastModifiedEpochMs < halfYearAgo }
                 }
-                CollectionType.RECENTLY_DELETED -> {
+                CollectionType.RECENTLY_DELETED -> withContext(Dispatchers.IO) {
                     val trashFiles = mutableListOf<FileItem>()
                     val recentLogs = actionLogDao.getRecentActions(100)
                     val trashDir = safeFileOps.getTrashDirectory()
@@ -512,7 +537,7 @@ class ViewViewModel @Inject constructor(
                             val origExt = File(log.originalPath).extension
                             trashFiles.add(
                                 FileItem(
-                                    id = log.id,
+                                    id = 0L,
                                     path = tPath,
                                     name = origName,
                                     extension = origExt,
@@ -528,11 +553,11 @@ class ViewViewModel @Inject constructor(
                     }
 
                     for (f in onDiskTrashFiles) {
-                        if (f.absolutePath !in mappedPaths) {
+                        if (f.isFile && !f.name.equals(".nomedia", ignoreCase = true) && f.absolutePath !in mappedPaths) {
                             val ext = f.extension
                             trashFiles.add(
                                 FileItem(
-                                    id = f.hashCode().toLong(),
+                                    id = 0L,
                                     path = f.absolutePath,
                                     name = f.name,
                                     extension = ext,
@@ -584,64 +609,94 @@ class ViewViewModel @Inject constructor(
 
     fun restoreTrashFile(file: FileItem) {
         viewModelScope.launch {
-            val log = actionLogDao.getByTrashPath(file.path)
-            val origPath = log?.originalPath ?: run {
-                val trashDir = safeFileOps.getTrashDirectory().absolutePath
-                val rel = file.path.removePrefix(trashDir).removePrefix("/")
-                val cleanName = if (rel.contains("_")) rel.substringAfterLast("_") else rel
-                val extDir = Environment.getExternalStorageDirectory()
-                File(File(extDir, "Download"), cleanName).absolutePath
+            val result = withContext(Dispatchers.IO) {
+                val log = actionLogDao.getByTrashPath(file.path)
+                val origPath = log?.originalPath ?: run {
+                    val trashDir = safeFileOps.getTrashDirectory().absolutePath
+                    val rel = file.path.removePrefix(trashDir).removePrefix("/")
+                    val cleanName = if (rel.contains("_")) rel.substringAfterLast("_") else rel
+                    val extDir = Environment.getExternalStorageDirectory()
+                    File(File(extDir, "Download"), cleanName).absolutePath
+                }
+                val ok = safeFileOps.restoreFromTrash(file.path, origPath)
+                if (ok) {
+                    actionLogDao.markTrashPathUndone(file.path)
+                    // IMPORTANT: Reset id=0L so Room @Upsert inserts/resolves by path without colliding on ActionLog.id
+                    val diskFile = File(origPath)
+                    val restoredItem = file.copy(
+                        id = 0L,
+                        path = origPath,
+                        sizeBytes = if (diskFile.exists()) diskFile.length() else file.sizeBytes,
+                        lastModifiedEpochMs = if (diskFile.exists()) diskFile.lastModified() else file.lastModifiedEpochMs
+                    )
+                    val realId = fileRepository.insertOrUpdate(restoredItem)
+                    if (realId != 0L) {
+                        searchDao.batchIndexFilenames(listOf(realId to restoredItem.name))
+                    }
+                }
+                ok
             }
-            val ok = safeFileOps.restoreFromTrash(file.path, origPath)
-            if (ok) {
-                actionLogDao.markTrashPathUndone(file.path)
-                val restoredItem = file.copy(path = origPath)
-                fileRepository.insertOrUpdate(restoredItem)
-                val updated = _uiState.value.activeDrillDownFiles.filter { it.path != file.path }
-                _uiState.value = _uiState.value.copy(
-                    actionResultMessage = "Restored ${file.name} to original folder",
-                    activeDrillDownFiles = updated
-                )
-                loadData()
+            if (result) {
+                rawCategoryFiles = rawCategoryFiles.filter { it.path != file.path }
+                _uiState.update { state ->
+                    state.copy(
+                        actionResultMessage = "Restored ${file.name} to original folder",
+                        activeDrillDownFiles = state.activeDrillDownFiles.filter { it.path != file.path }
+                    )
+                }
+                actionEngine.notifyMutated()
             } else {
-                _uiState.value = _uiState.value.copy(actionResultMessage = "Failed to restore ${file.name}")
+                _uiState.update { it.copy(actionResultMessage = "Failed to restore ${file.name}") }
             }
         }
     }
 
     fun permanentlyDeleteTrashFile(file: FileItem) {
         viewModelScope.launch {
-            safeFileOps.permanentlyDelete(file.path)
-            actionLogDao.deleteByTrashPath(file.path)
-            val updated = _uiState.value.activeDrillDownFiles.filter { it.path != file.path }
-            _uiState.value = _uiState.value.copy(
-                actionResultMessage = "Permanently deleted ${file.name}",
-                activeDrillDownFiles = updated
-            )
-            loadData()
+            withContext(Dispatchers.IO) {
+                safeFileOps.permanentlyDelete(file.path)
+                actionLogDao.deleteByTrashPath(file.path)
+            }
+            rawCategoryFiles = rawCategoryFiles.filter { it.path != file.path }
+            _uiState.update { state ->
+                state.copy(
+                    actionResultMessage = "Permanently deleted ${file.name}",
+                    activeDrillDownFiles = state.activeDrillDownFiles.filter { it.path != file.path }
+                )
+            }
+            actionEngine.notifyMutated()
         }
     }
 
     fun emptyTrash() {
         viewModelScope.launch {
-            val count = safeFileOps.emptyTrash()
-            _uiState.value = _uiState.value.copy(
-                actionResultMessage = "Emptied trash ($count files removed)",
-                activeDrillDownFiles = emptyList()
-            )
-            loadData()
+            val count = withContext(Dispatchers.IO) {
+                val deleted = safeFileOps.emptyTrash()
+                actionLogDao.markAllTrashEmptied()
+                deleted
+            }
+            rawCategoryFiles = emptyList()
+            _uiState.update {
+                it.copy(
+                    actionResultMessage = "Emptied trash ($count files removed)",
+                    activeDrillDownFiles = emptyList()
+                )
+            }
+            actionEngine.notifyMutated()
         }
     }
 
     fun closeDrillDown() {
         rawCategoryFiles = emptyList()
-        _uiState.value = _uiState.value.copy(
-            activeDrillDownTitle = null,
-            activeDrillDownFiles = emptyList(),
-            activeImageClassification = ImageClassification.ALL,
-            showPeopleFolder = false,
-            selectedPersonClusterId = null
-        )
+        _uiState.update {
+            it.copy(
+                activeDrillDownTitle = null,
+                activeDrillDownFiles = emptyList(),
+                activeImageClassification = ImageClassification.ALL,
+                showPeopleFolder = false,
+                selectedPersonClusterId = null
+            )
+        }
     }
 
     fun openPeopleFolder() {
@@ -651,100 +706,102 @@ class ViewViewModel @Inject constructor(
     fun scanFacesNow() {
         viewModelScope.launch {
             if (_uiState.value.isFaceScanning) return@launch
-            _uiState.value = _uiState.value.copy(
-                isFaceScanning = true,
-                faceScanProgressText = "Analyzing photos with Google ML Kit..."
-            )
-            withContext(Dispatchers.IO) {
-                // If there are already faces in DB, cluster and refresh them immediately!
-                runClusteringInternal()
-                refreshClustersInState()
-
-                var allPhotos = fileRepository.getAllFiles().filter {
-                    it.category == FileCategory.IMAGE_PHOTO || it.category == FileCategory.IMAGE_SCREENSHOT
-                }
-                if (allPhotos.isEmpty()) {
-                    allPhotos = _uiState.value.mediaItems.filter { !it.isVideo }.map { it.toFileItem() }
-                }
-
-                // Prioritize Camera / DCIM and Pictures first!
-                val prioritized = allPhotos.sortedByDescending { photo ->
-                    val p = photo.path.lowercase(Locale.ROOT)
-                    when {
-                        p.contains("/dcim/") || p.contains("/camera/") -> 100
-                        p.contains("/pictures/") || p.contains("/whatsapp") -> 50
-                        else -> 10
-                    }
-                }
-
-                val existingFaces = faceClusterDao.getAllFaces()
-                val processedPaths = existingFaces.map { it.imagePath }.toSet()
-                val toProcess = prioritized.filter { it.path !in processedPaths }
-
-                val total = toProcess.size
-                var newFacesFound = 0
-                for ((idx, photo) in toProcess.withIndex()) {
-                    val file = File(photo.path)
-                    if (file.exists() && file.canRead()) {
-                        if (idx % 5 == 0) {
-                            _uiState.value = _uiState.value.copy(
-                                faceScanProgressText = "Scanning photo ${idx + 1} of $total..."
-                            )
-                        }
-                        val detectedFaces = faceDetectionEngine.detectFacesInFile(file)
-                        for (face in detectedFaces) {
-                            val buffer = ByteBuffer.allocate(face.embedding.size * 4)
-                            buffer.asFloatBuffer().put(face.embedding)
-                            val entity = FaceClusterEntity(
-                                imagePath = file.absolutePath,
-                                faceEmbedding = buffer.array(),
-                                personClusterId = -1,
-                                thumbnailPath = face.thumbnailPath
-                            )
-                            faceClusterDao.insertFace(entity)
-                            newFacesFound++
-                        }
-
-                        // Run incremental clustering every 15 faces found
-                        if (newFacesFound > 0 && newFacesFound % 15 == 0) {
-                            runClusteringInternal()
-                            refreshClustersInState()
-                        }
-                    }
-                }
-
-                // Final clustering pass
-                runClusteringInternal()
-                refreshClustersInState()
+            _uiState.update {
+                it.copy(
+                    isFaceScanning = true,
+                    faceScanProgressText = "Analyzing photos with Google ML Kit..."
+                )
             }
+            try {
+                withContext(Dispatchers.IO) {
+                    FaceClusterHelper.ensureV2ResetIfNeeded(context, faceClusterDao)
+                    runClusteringInternal()
+                    refreshClustersInState()
 
-            _uiState.value = _uiState.value.copy(
-                isFaceScanning = false,
-                faceScanProgressText = ""
-            )
+                    var allPhotos = fileRepository.getAllFiles().filter {
+                        it.category == FileCategory.IMAGE_PHOTO || it.category == FileCategory.IMAGE_SCREENSHOT
+                    }
+                    if (allPhotos.isEmpty()) {
+                        allPhotos = _uiState.value.mediaItems.filter { !it.isVideo }.map { it.toFileItem() }
+                    }
+
+                    val existingFaces = faceClusterDao.getAllFaces()
+                    val processedPaths = existingFaces.map { it.imagePath }.toSet()
+                    val toProcess = allPhotos
+                        .filter { photo ->
+                            photo.path !in processedPaths &&
+                                ImageCategoryClassifier.isWorthAnalyzing(photo) &&
+                                !ImageCategoryClassifier.isScreenshot(photo) &&
+                                !ImageCategoryClassifier.isNonPhotoFace(photo.imageLabels, photo.name, photo.path) &&
+                                !(ImageCategoryClassifier.SCANNED_MARKER in photo.imageLabels && !photo.hasFaces)
+                        }
+                        .sortedByDescending { photo ->
+                            val p = photo.path.lowercase(Locale.ROOT)
+                            when {
+                                p.contains("/dcim/") || p.contains("/camera/") -> 100
+                                p.contains("/pictures/") -> 60
+                                p.contains("/whatsapp") -> 40
+                                else -> 10
+                            }
+                        }
+                        .take(1500)
+
+                    val total = toProcess.size
+                    val newFacesFound = AtomicInteger(0)
+                    val scanned = AtomicInteger(0)
+                    val semaphore = Semaphore(4)
+
+                    coroutineScope {
+                        toProcess.map { photo ->
+                            async {
+                                semaphore.withPermit {
+                                    val file = File(photo.path)
+                                    if (file.exists() && file.canRead()) {
+                                        val detectedFaces = faceDetectionEngine.detectFacesInFile(file)
+                                        for (face in detectedFaces) {
+                                            val buffer = ByteBuffer.allocate(face.embedding.size * 4)
+                                            buffer.asFloatBuffer().put(face.embedding)
+                                            val entity = FaceClusterEntity(
+                                                imagePath = file.absolutePath,
+                                                faceEmbedding = buffer.array(),
+                                                personClusterId = -1,
+                                                thumbnailPath = face.thumbnailPath
+                                            )
+                                            faceClusterDao.insertFace(entity)
+                                            newFacesFound.incrementAndGet()
+                                        }
+                                    }
+                                    val done = scanned.incrementAndGet()
+                                    if (done % 10 == 0 || done == total) {
+                                        _uiState.update {
+                                            it.copy(faceScanProgressText = "Scanning photo $done of $total...")
+                                        }
+                                    }
+                                }
+                            }
+                        }.awaitAll()
+                    }
+
+                    if (newFacesFound.get() > 0 || _uiState.value.faceClusters.isEmpty()) {
+                        runClusteringInternal()
+                        refreshClustersInState()
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            } finally {
+                _uiState.update {
+                    it.copy(isFaceScanning = false, faceScanProgressText = "")
+                }
+            }
         }
     }
 
     private suspend fun runClusteringInternal() {
         try {
-            val allFaces = faceClusterDao.getAllFaces()
-            if (allFaces.isEmpty()) return
-
-            val floatEmbeddings = allFaces.map { entity ->
-                val buffer = ByteBuffer.wrap(entity.faceEmbedding).order(ByteOrder.BIG_ENDIAN).asFloatBuffer()
-                val array = FloatArray(buffer.capacity())
-                buffer.get(array)
-                Pair(entity.id, array)
-            }
-            val clusters = faceClusterer.clusterFaces(floatEmbeddings)
-            for ((clusterId, faceIds) in clusters) {
-                for (id in faceIds) {
-                    faceClusterDao.updateClusterId(id, clusterId)
-                }
-            }
-        } catch (e: Exception) {
-            // Graceful fallback
-        }
+            FaceClusterHelper.clusterAndPersist(faceClusterDao, faceClusterer)
+        } catch (_: Exception) {}
     }
 
     private suspend fun refreshClustersInState() {
@@ -756,16 +813,16 @@ class ViewViewModel @Inject constructor(
                 clusterMap[id] = faces
             }
         }
-        _uiState.value = _uiState.value.copy(faceClusters = clusterMap)
+        _uiState.update { it.copy(faceClusters = clusterMap) }
     }
 
     fun selectPersonCluster(clusterId: Int?) {
-        _uiState.value = _uiState.value.copy(selectedPersonClusterId = clusterId)
+        _uiState.update { it.copy(selectedPersonClusterId = clusterId) }
     }
 
     fun closePeopleFolder() {
         if (_uiState.value.selectedPersonClusterId != null) {
-            _uiState.value = _uiState.value.copy(selectedPersonClusterId = null)
+            _uiState.update { it.copy(selectedPersonClusterId = null) }
         } else {
             setImageClassification(ImageClassification.ALL)
         }
@@ -774,14 +831,14 @@ class ViewViewModel @Inject constructor(
     fun deleteFile(file: FileItem) {
         viewModelScope.launch {
             val proposal = actionEngine.proposeTrash(listOf(file), "Move ${file.name} to Trash")
-            val result = actionEngine.executeAction(proposal)
-            // Update drill-down list immediately (before async loadData overwrites state)
-            val updated = _uiState.value.activeDrillDownFiles.filter { it.path != file.path }
-            _uiState.value = _uiState.value.copy(
-                actionResultMessage = result.message,
-                activeDrillDownFiles = updated
-            )
-            loadData()
+            val result = withContext(Dispatchers.IO) { actionEngine.executeAction(proposal) }
+            rawCategoryFiles = rawCategoryFiles.filter { it.path != file.path }
+            _uiState.update { state ->
+                state.copy(
+                    actionResultMessage = result.message,
+                    activeDrillDownFiles = state.activeDrillDownFiles.filter { it.path != file.path }
+                )
+            }
         }
     }
 
@@ -796,10 +853,9 @@ class ViewViewModel @Inject constructor(
     fun confirmCleanupProposal() {
         val proposal = _uiState.value.pendingActionProposal ?: return
         viewModelScope.launch {
-            _uiState.value = _uiState.value.copy(pendingActionProposal = null)
-            val result = actionEngine.executeAction(proposal)
-            _uiState.value = _uiState.value.copy(actionResultMessage = result.message)
-            loadData()
+            _uiState.update { it.copy(pendingActionProposal = null) }
+            val result = withContext(Dispatchers.IO) { actionEngine.executeAction(proposal) }
+            _uiState.update { it.copy(actionResultMessage = result.message) }
         }
     }
 
@@ -1051,6 +1107,7 @@ class ViewViewModel @Inject constructor(
         val downloads = files.filter { it.path.contains("download", ignoreCase = true) }
         val apps = files.filter { it.category == FileCategory.INSTALLER || it.extension.equals("apk", ignoreCase = true) }
         val archives = files.filter { it.category == FileCategory.ARCHIVE }
+        val computedTopFolders = computeTopFolders(files, limit = 6)
 
         val appsBytes = apps.sumOf { it.sizeBytes }
         val photosBytes = photos.sumOf { it.sizeBytes }
@@ -1137,16 +1194,19 @@ class ViewViewModel @Inject constructor(
             )
             val totalReclaimable = reclaimableCategories.sumOf { it.bytes }
 
-            _uiState.value = _uiState.value.copy(
-                totalUsedBytes = usedDeviceBytes,
-                totalDeviceBytes = totalDeviceBytes,
-                segments = segments,
-                insights = insights,
-                categories = categories,
-                collections = collections,
-                reclaimableTotalBytes = totalReclaimable,
-                reclaimableCategories = reclaimableCategories
-            )
+            _uiState.update {
+                it.copy(
+                    totalUsedBytes = usedDeviceBytes,
+                    totalDeviceBytes = totalDeviceBytes,
+                    segments = segments,
+                    insights = insights,
+                    categories = categories,
+                    collections = collections,
+                    topFolders = computedTopFolders,
+                    reclaimableTotalBytes = totalReclaimable,
+                    reclaimableCategories = reclaimableCategories
+                )
+            }
         }
 
         // Emit instant UI breakdown immediately without blocking on multi-GB SHA-256 hashing
@@ -1158,13 +1218,15 @@ class ViewViewModel @Inject constructor(
 
         buildCollectionsAndMetrics(preHashedDupItems)
 
-        // Compute full duplicate scan asynchronously once without blocking category breakdown
-        if (files.isNotEmpty() && dupScanJob?.isActive != true) {
+        if (files.isNotEmpty()) {
+            dupScanJob?.cancel()
             dupScanJob = viewModelScope.launch(Dispatchers.IO) {
                 try {
                     val exactDups = duplicateDetectionUseCase.findExactDuplicates()
                     val dupDeleteItems = exactDups.flatMap { it.deleteCandidates }
                     buildCollectionsAndMetrics(dupDeleteItems)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {}
             }
         }
@@ -1184,6 +1246,30 @@ class ViewViewModel @Inject constructor(
     companion object {
         fun formatBytes(bytes: Long): String {
             return formatBytesHelper(bytes)
+        }
+
+        fun computeTopFolders(files: List<FileItem>, limit: Int = 6): List<FolderSummary> {
+            return files
+                .asSequence()
+                .filter { it.sizeBytes > 0L }
+                .groupBy { it.path.replace('\\', '/').substringBeforeLast('/', "") }
+                .filterKeys { it.isNotBlank() }
+                .map { (folderPath, items) ->
+                    val shortPath = folderPath
+                        .removePrefix("/storage/emulated/0/")
+                        .removePrefix("/sdcard/")
+                        .ifBlank { folderPath }
+                    val displayName = shortPath.split('/').filter { it.isNotBlank() }.takeLast(2).joinToString(" / ")
+                        .ifBlank { folderPath.substringAfterLast('/') }
+                    FolderSummary(
+                        folderPath = folderPath,
+                        displayName = displayName,
+                        count = items.size,
+                        totalBytes = items.sumOf { it.sizeBytes }
+                    )
+                }
+                .sortedByDescending { it.totalBytes }
+                .take(limit)
         }
     }
 }
